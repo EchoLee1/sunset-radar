@@ -380,13 +380,19 @@ def render(songs, total_cands, missing_tags, warnings=None):
 # ----------------------------------------------------------------------
 DX_BASE = "https://api.dataxapi.com/v1"
 SNAP_PATH = os.path.join(BASE, "music_snapshots.json")
+ACC_PATH = os.path.join(BASE, "account_snapshots.json")
 
 # 歌名里出现这些字，大概率是怀旧/自然/情感类，贴近她的声线。
 # 很粗，但作为第一层过滤够用，最终由人拍板。
 FIT_WORDS = ("花 月 雨 雪 风 云 山 海 天 星 光 秋 春 冬 夏 夜 灯 路 桥 河 湖 树 叶 "
              "故 旧 前 那 时 岁 月 人 间 远 方 归 家 乡 童 老 念 想 等 别 离 梦 唱").split()
 BAD_WORDS = ("Remix remix 电音 DJ dj 说唱 Rap rap 摇滚 燃 蹦 嗨 舞 "
-             "伴奏 纯享 剪辑版 加速 降速 抖音热歌").split()
+             "剪辑版 加速 降速 抖音热歌").split()
+
+# 这些直接整首剔除：没有演唱部分，翻唱用不了
+DROP_WORDS = ("演奏", "伴奏", "纯音乐", "器乐", "钢琴", "古筝", "二胡", "笛子", "口琴",
+              "小提琴", "大提琴", "指弹", "纯享", "无人声", "无词", "消音",
+              "卡拉OK", "卡拉ok", "KTV", "ktv", "铃声", "轻音乐", "BGM", "bgm")
 
 
 def name_hint(name):
@@ -456,6 +462,12 @@ def fetch_douyin(key, max_songs=20, verbose=True):
     if verbose:
         print(f"[音乐榜] 取到 {len(items)} 首")
 
+    before = len(items)
+    items = [it for it in items
+             if not any(w in (it.get("name") or "") for w in DROP_WORDS)]
+    if verbose and before != len(items):
+        print(f"[过滤] 剔掉 {before - len(items)} 首演奏/伴奏/纯音乐")
+
     ranked = sorted(items, key=lambda it: (name_hint(it.get("name")), it.get("heat") or 0),
                     reverse=True)
     picked = ranked[:max_songs]
@@ -494,6 +506,98 @@ def fetch_douyin(key, max_songs=20, verbose=True):
 
     save_snaps(snaps, today, table)
     return songs
+
+
+def sec_uid_of(ident):
+    if "/user/" in ident:
+        return ident.split("/user/")[-1].split("?")[0].strip()
+    return ident
+
+
+def fetch_videos(key, ident, view="standard"):
+    d = dx_get("/douyin/users/videos/list", {"id": sec_uid_of(ident), "view": view}, key)
+    return (d.get("data") or {}).get("items") or []
+
+
+def videos_brief(key, ident, days=30):
+    """近 N 天作品表现：条数、平均赞、最高赞那条的标题。"""
+    try:
+        items = fetch_videos(key, ident)
+    except Exception as e:
+        return f"作品明细取不到（{e}）"
+    if not items:
+        return ""
+    cutoff = dt.datetime.now(TZ) - dt.timedelta(days=days)
+    recent = []
+    for it in items:
+        ts = it.get("published_at") or ""
+        try:
+            t = dt.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        except Exception:
+            continue
+        if t >= cutoff:
+            recent.append(it)
+    if not recent:
+        return f"近 {days} 天没有新作品"
+    likes = [(it.get("metrics") or {}).get("likes") or 0 for it in recent]
+    top = max(recent, key=lambda it: (it.get("metrics") or {}).get("likes") or 0)
+    top_like = (top.get("metrics") or {}).get("likes") or 0
+    top_title = (top.get("title") or top.get("text") or "").replace("\n", " ")[:18]
+    return (f"近{days}天 {len(recent)} 条 ｜ 均赞 {sum(likes) // len(likes):,} ｜ "
+            f"最高《{top_title}》{top_like:,}")
+
+
+def fetch_account(key, ident):
+    """查自己的账号：粉丝数、作品数、总获赞。ident 可以是主页链接或 sec_uid。"""
+    params = {"view": "full"}
+    if ident.startswith("http") or "douyin.com" in ident:
+        params["url"] = ident
+    else:
+        params["id"] = ident
+    d = dx_get("/douyin/users/get", params, key)
+    it = (d.get("data") or {}).get("item") or {}
+    m = it.get("metrics") or {}
+    ext = it.get("ext") or {}
+    return {
+        "name": it.get("name") or "",
+        "followers": m.get("followers", it.get("followers")),
+        "posts": m.get("posts", it.get("posts")),
+        "likes": ext.get("likes", it.get("likes")),
+    }
+
+
+def account_report(key, ident, today):
+    """存当天快照，并和最近一次历史比出增量。"""
+    cur = fetch_account(key, ident)
+    snaps = {}
+    if os.path.exists(ACC_PATH):
+        try:
+            with open(ACC_PATH, "r", encoding="utf-8") as f:
+                snaps = json.load(f)
+        except Exception:
+            snaps = {}
+    snaps[today] = cur
+    keep = sorted(snaps)[-90:]
+    snaps = {k: snaps[k] for k in keep}
+    with open(ACC_PATH, "w", encoding="utf-8") as f:
+        json.dump(snaps, f, ensure_ascii=False, indent=0)
+
+    prev_dates = [d for d in sorted(snaps) if d < today]
+    line = ""
+    if cur.get("followers") is not None:
+        line = f"**{cur['name']}** {cur['followers']:,} 粉"
+        if cur.get("posts"):
+            line += f" ｜ 作品 {cur['posts']}"
+        if prev_dates:
+            d0 = prev_dates[-1]
+            try:
+                days = (dt.date.fromisoformat(today) - dt.date.fromisoformat(d0)).days
+                df = cur["followers"] - snaps[d0]["followers"]
+                if days > 0:
+                    line += f" ｜ {days}日 {df:+,}（日均 {df / days:+.0f}）"
+            except Exception:
+                pass
+    return line
 
 
 def douyin_songs(key, max_songs=20):
@@ -560,6 +664,19 @@ def run(args):
             f"从抖音音乐榜 {len(songs)} 首里选出的，"
             "风格是按歌名猜的，使用时看「使用人数」和「日均」两个数"
         ]
+        acc = cfg.get("douyin_account", "")
+        if acc:
+            now = dt.datetime.now(TZ)
+            try:
+                line = account_report(key, acc, now.date().isoformat())
+                if line:
+                    warns.append("账号 " + line)
+                if now.weekday() == 0:  # 每周一附一次作品复盘
+                    brief = videos_brief(key, acc)
+                    if brief:
+                        warns.append("作品 " + brief)
+            except Exception as e:
+                print("[账号查询失败]", e)
         title = f"选题雷达｜{picked[0]['name']} 等 {len(picked)} 首"
         body = render(picked, len(songs), 0, warns)
         return finish(args, title, body, picked, len(songs), 0)
