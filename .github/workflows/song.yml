@@ -30,16 +30,15 @@ jobs:
         env:
           PUSH_CHANNEL: serverchan
           SERVERCHAN_KEY: ${{ secrets.SERVERCHAN_KEY }}
-        run: python song_radar.py
+          DATAXAPI_KEY: ${{ secrets.DATAXAPI_KEY }}
+        run: python song_radar.py --source douyin --max-songs 20
 
       - name: 把历史记录写回仓库
         if: always()
         run: |
           git config user.name  "sunset-radar-bot"
           git config user.email "bot@users.noreply.github.com"
-          if [ -s song_history.jsonl ]; then
-            git add song_history.jsonl
-          fi
+          git add -A song_history.jsonl music_snapshots.json 2>/dev/null || true
           if git diff --cached --quiet; then
             echo "无新记录"
           else
