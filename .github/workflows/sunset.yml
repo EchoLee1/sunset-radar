@@ -45,8 +45,8 @@ jobs:
 
       - name: 生成并推送提醒
         env:
-          PUSH_CHANNEL: pushplus
-          PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+          PUSH_CHANNEL: serverchan
+          SERVERCHAN_KEY: ${{ secrets.SERVERCHAN_KEY }}
         run: python sunset_radar.py --slot ${{ steps.pick.outputs.slot }}
 
       - name: 把历史记录写回仓库
