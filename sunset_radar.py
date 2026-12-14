@@ -374,55 +374,33 @@ def advice_from_parts(p, env):
 
 
 def render(meta, tl, env, score, fire, parts, slot):
-    tag, line = verdict(score, fire, env["mid"], env["high"])
+    """
+    微信卡片渲染注意事项：
+    1. 单换行会被合并成空格，所以每块只写一行，块之间空一行。
+    2. 不用 ASCII 进度条（###...），在窄卡片里很丑，改用数字。
+    3. 标题独立成立，正文只放决策所需。
+    """
+    tag, _ = verdict(score, fire, env["mid"], env["high"])
     name = meta["name"]
     weekday = "一二三四五六日"[tl["sunset"].weekday()]
+    arrive = tl["golden_start"] - dt.timedelta(minutes=meta.get("reserve_minutes", 10))
 
-    head = f"【落日雷达】{name} {tl['sunset'].month}月{tl['sunset'].day}日 周{weekday}"
-    title = f"{head} 评分 {score:.0f} · {tag}"
-
-    if slot == "preview":
-        sub = "（明天的预报，明晚再看一次确认）"
-    else:
-        sub = "（今天，出发前最后确认）"
-
-    lines = []
-    lines.append(f"**{name}** {tl['sunset'].strftime('%m月%d日')} 周{weekday}{sub}")
-    lines.append("")
+    short = name.replace("湿地公园", "").replace("国家", "")
+    title = f"落日雷达｜{short} 评分{score:.0f} {tag}｜{fmt(arrive)}到场"
 
     az = tl["azimuth"]
-    az_txt = f"西偏南 {270 - az:.0f}°" if az <= 270 else f"西偏北 {az - 270:.0f}°"
+    slot_txt = "明日预判" if slot == "preview" else "今日确认"
 
-    lines.append(
-        f"天文日落 **{fmt(tl['sunset'])}** ｜ 落入西山 **{fmt(tl['ridge'])}** ｜ "
-        f"落点 {az:.0f}°（{az_txt}）"
-    )
-    lines.append(
-        f"黄金时刻 {fmt(tl['golden_start'])} - {fmt(tl['ridge'])} ｜ "
-        f"蓝调 {fmt(tl['blue_start'])} - {fmt(tl['blue_end'])}"
-    )
-    lines.append("")
-    lines.append(f"**{score:.0f} / 100**  `{bar(score)}`  {tag}")
-    lines.append(f"判定：{line}")
-    lines.append(f"火烧云潜力 {fire:.0f}%")
-    lines.append("")
-    lines.append(
-        f"云层  低云 {env['low']:.0f}% ｜ 中云 {env['mid']:.0f}% ｜ 高云 {env['high']:.0f}%"
-    )
-    lines.append(
-        f"通透  能见度 {env['vis'] / 1000:.0f}km ｜ 湿度 {env['rh']:.0f}% ｜ "
-        f"降水概率 {env['pop']:.0f}%"
-    )
-    lines.append(
-        f"风    {wind_dir(env['wdir'])} {env['wind']:.1f} m/s ｜ 气温 {env['temp']:.1f}℃ ｜ 露点 {env['dew']:.1f}℃"
-    )
-    lines.append("")
-
-    arrive = tl["golden_start"] - dt.timedelta(minutes=meta.get("reserve_minutes", 10))
-    lines.append(f"**建议 {fmt(arrive)} 到场**")
-    lines.append(advice_from_parts(parts, env))
-
-    return title, "\n".join(lines)
+    blocks = [
+        f"**{tl['sunset'].strftime('%m/%d')} 周{weekday} · {score:.0f}/100 · {tag}** · {slot_txt}",
+        f"落山 **{fmt(tl['ridge'])}** ｜ 到场 **{fmt(arrive)}**",
+        f"落点 {az:.0f}° ｜ 蓝调 {fmt(tl['blue_start'])}–{fmt(tl['blue_end'])}",
+        f"低云 {env['low']:.0f}% ｜ 中云 {env['mid']:.0f}% ｜ 高云 {env['high']:.0f}%",
+        f"能见度 {env['vis'] / 1000:.0f}km ｜ 降水 {env['pop']:.0f}% ｜ "
+        f"{wind_dir(env['wdir'])}风 {env['wind']:.1f}m/s",
+        advice_from_parts(parts, env),
+    ]
+    return title, "\n\n".join(blocks)
 
 
 # ----------------------------------------------------------------------
@@ -462,11 +440,18 @@ def push(channel, cfg, title, content):
                 {"token": token, "title": title, "content": content, "template": "markdown"},
             )
             print("[pushplus]", out)
+            if json.loads(out).get("code") != 200:
+                raise RuntimeError("PushPlus 拒绝了这次推送")
 
         elif channel == "serverchan":
             key = _cred(p, "serverchan_key", "SERVERCHAN_KEY")
             if not key:
-                raise RuntimeError("缺少 serverchan key（config.json 或环境变量 SERVERCHAN_KEY）")
+                raise RuntimeError("缺少 SERVERCHAN_KEY（GitHub Secret 或环境变量）")
+            if not key.startswith("SCT"):
+                raise RuntimeError(
+                    "SendKey 应以 SCT 开头，那是 Server酱 Turbo。"
+                    "sctp 开头的是 Server酱³，接口地址不同，本脚本不支持"
+                )
             body = urllib.parse.urlencode({"title": title, "desp": content}).encode()
             req = urllib.request.Request(
                 f"https://sctapi.ftqq.com/{key}.send",
@@ -475,7 +460,10 @@ def push(channel, cfg, title, content):
                 method="POST",
             )
             with urllib.request.urlopen(req, timeout=30) as r:
-                print("[serverchan]", r.read().decode("utf-8", "replace"))
+                out = r.read().decode("utf-8", "replace")
+            print("[serverchan]", out)
+            if json.loads(out).get("code") != 0:
+                raise RuntimeError("Server酱拒绝了这次推送")
 
         elif channel == "wecom":
             url = _cred(p, "wecom_webhook", "WECOM_WEBHOOK")
@@ -605,12 +593,14 @@ def run(args):
         }, ensure_ascii=False, indent=2))
         return
 
+    sent = "dry-run"
     if args.dry_run:
+        print(f"[推送标题] {title}\n")
         print(content)
         print("\n" + "-" * 52)
         print(f"[dry-run] 通道={args.push or cfg.get('push',{}).get('channel')}，未推送")
     else:
-        push(args.push, cfg, title, content)
+        sent = push(args.push, cfg, title, content)
 
     log_history({
         "logged_at": now.strftime("%Y-%m-%d %H:%M"),
@@ -621,10 +611,15 @@ def run(args):
         "score": score,
         "fire": fire,
         "verdict": verdict(score, fire, env["mid"], env["high"])[0],
+        "channel": sent,
         "low": env["low"], "mid": env["mid"], "high": env["high"],
         "vis_km": round(env["vis"] / 1000, 1),
         "pop": env["pop"],
     })
+
+    # 推送失败必须让外层知道，否则 GitHub Actions 会显示绿勾造成误判
+    if sent == "failed":
+        raise SystemExit("[!] 推送失败：请检查 token 是否正确、是否已关注对应公众号")
 
 
 def main():
