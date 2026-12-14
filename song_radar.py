@@ -432,8 +432,9 @@ def chart_new_flags(ids, today):
         except Exception:
             hist = {}
     prev_dates = [d for d in sorted(hist) if d < today]
-    new = set() if prev_dates else set(ids)
-    if prev_dates:
+    if not prev_dates:
+        new = set()  # 没有基线，不能把全榜都算成新进榜
+    else:
         new = set(ids) - set(hist[prev_dates[-1]])
     hist[today] = list(ids)
     keep = sorted(hist)[-60:]
@@ -727,7 +728,7 @@ def douyin_songs(key, max_songs=20, topic_ids=None, topic_pages=3):
         else:
             heat = clamp(45.0 + g / 2.0) if g > 0 else clamp(40.0 + g)
         if r.get("is_new"):
-            heat = clamp(heat + 22)
+            heat = clamp(heat + 12)
         s = {
             "is_new": r.get("is_new"),
             "name": r["name"],
