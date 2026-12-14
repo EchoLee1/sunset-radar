@@ -1,0 +1,407 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+选题雷达 / song_radar.py
+------------------------------------------------------------
+每天从人工候选池里挑出 5 首翻唱备选，按角色分组，推送到微信。
+
+核心原则（按实际运营需求定，不是按数据好看定）
+1. 热度不参与剔除，只参与分组。一个从不唱热歌的账号，算法活跃度和
+   品牌方的"跟热点能力"评价都会掉，所以热歌必须有位置。
+2. 匹配度看的是"离她 9 首已验证爆款有多近"，不是全网排名。
+   冷门但极贴声线的歌，照样能当主攻。
+3. 算法只负责排序和分组，最终唱哪首由人定。
+
+三档角色
+  引流款 ×2 —— 正在爆，风格六成合就够，用来蹭流量、保活跃、给品牌方看
+  主攻款 ×2 —— 上升期 + 高匹配，内容支柱，最可能出爆款
+  试验款 ×1 —— 低粉爆款或风格边缘，低成本试新方向
+
+用法
+  python song_radar.py                  # 按 config 推送
+  python song_radar.py --dry-run        # 只打印
+  python song_radar.py --top 5          # 推几首
+  python song_radar.py --list-tags      # 看可用标签词表
+"""
+
+import argparse
+import json
+import os
+import sys
+import datetime as dt
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, BASE)
+
+from sunset_radar import push, load_config, TZ  # 复用已有的推送与配置
+
+ANCHORS_PATH = os.path.join(BASE, "anchors.json")
+CANDIDATES_PATH = os.path.join(BASE, "candidates.txt")
+DB_PATH = os.path.join(BASE, "songs_db.json")
+HISTORY_PATH = os.path.join(BASE, "song_history.jsonl")
+
+
+# ----------------------------------------------------------------------
+# 词表与打分
+# ----------------------------------------------------------------------
+def clamp(x, lo=0.0, hi=100.0):
+    return max(lo, min(hi, x))
+
+
+def load_anchors():
+    with open(ANCHORS_PATH, "r", encoding="utf-8") as f:
+        raw = json.load(f)
+
+    counts, total = {}, 0
+    for a in raw["anchors"]:
+        total += 1
+        for t in a["tags"]:
+            counts[t] = counts.get(t, 0) + 1
+    weights = {t: c / total for t, c in counts.items()}
+
+    # 用权重最高的 4 个标签之和做归一化基准：一首歌集齐这四个内核即为满分
+    base = sum(sorted(weights.values(), reverse=True)[:4]) or 1.0
+    penalty = {k: v for k, v in raw.get("penalty", {}).items() if not k.startswith("_")}
+    return raw["vocabulary"], weights, base, penalty, total
+
+
+def fit_score(tags, weights, base, penalty):
+    """风格匹配分：与锚点标签画像的重合度，减去冲突标签。无标签返回 None。"""
+    if not tags:
+        return None
+    hit = sum(weights.get(t, 0.0) for t in tags)
+    score = 100.0 * min(hit, base) / base
+    for t, p in penalty.items():
+        if t in tags:
+            score -= p
+    return clamp(score)
+
+
+HEAT_RULES = [
+    (("刷屏", "都在唱", "上热门", "爆了", "全网", "追着唱"), 92),
+    (("变多", "开始火", "刚火", "上升", "刷到好几次", "突然多"), 76),
+    (("一直", "平稳", "老歌", "常青"), 52),
+    (("少人", "冷门", "没什么人", "没人唱"), 26),
+]
+
+
+def heat_score(tags, note):
+    text = (note or "") + " " + " ".join(tags or [])
+    for words, val in HEAT_RULES:
+        if any(w in text for w in words):
+            return float(val)
+    return 55.0  # 未说明时按中性处理，而不是当成没热度
+
+
+def play_score(tags, db_entry):
+    """可唱性：优先读曲库的人工标注，否则按标签估。"""
+    if db_entry and isinstance(db_entry.get("play"), (int, float)):
+        return float(db_entry["play"])
+    if not tags:
+        return 55.0
+    s = 65.0
+    if "慢速" in tags or "中速" in tags:
+        s += 15
+    if "高音" in tags:
+        s -= 30
+    if "说唱" in tags or "快速" in tags:
+        s -= 25
+    if "女声向" in tags:
+        s += 10
+    return clamp(s)
+
+
+def comp_score(note):
+    """竞争友好度：大号唱遍了的减分，只有小号在唱的加分。"""
+    text = note or ""
+    if any(w in text for w in ("低粉", "小号", "没人唱", "少人")):
+        return 88.0
+    if any(w in text for w in ("大号", "百万", "大V", "几十万")):
+        return 32.0
+    return 55.0
+
+
+def total_score(fit, heat, play, comp):
+    return round(0.40 * fit + 0.30 * heat + 0.20 * play + 0.10 * comp, 1)
+
+
+# ----------------------------------------------------------------------
+# 候选池解析
+# ----------------------------------------------------------------------
+def parse_candidates(vocab):
+    if not os.path.exists(CANDIDATES_PATH):
+        return []
+
+    out = []
+    with open(CANDIDATES_PATH, "r", encoding="utf-8") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = [p.strip() for p in line.split("|")]
+            name = parts[0]
+            if not name:
+                continue
+            singer = parts[1] if len(parts) > 1 else ""
+            tags, note = [], ""
+            if len(parts) > 2:
+                third = parts[2]
+                pieces = [p.strip() for p in third.replace("，", ",").replace("、", ",").split(",")]
+                if any(p in vocab for p in pieces if p):
+                    tags = [p for p in pieces if p in vocab]
+                    unknown = [p for p in pieces if p and p not in vocab]
+                    if unknown:
+                        note = " ".join(unknown)
+                else:
+                    note = third
+            if len(parts) > 3:
+                note = (note + " " + parts[3]).strip()
+            out.append({"name": name, "singer": singer, "tags": tags, "note": note})
+    return out
+
+
+def load_prev_counts():
+    """统计每首歌历史上被推荐过几次，用于自动降权，避免老候选长期占位。"""
+    counts = {}
+    if not os.path.exists(HISTORY_PATH):
+        return counts
+    try:
+        with open(HISTORY_PATH, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:
+                    continue
+                for item in rec.get("picked", []):
+                    n = item.get("name")
+                    if n:
+                        counts[n] = counts.get(n, 0) + 1
+    except Exception:
+        pass
+    return counts
+
+
+def load_db():
+    if not os.path.exists(DB_PATH):
+        return {}
+    try:
+        with open(DB_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+# ----------------------------------------------------------------------
+# 分组
+# ----------------------------------------------------------------------
+def assign_roles(songs, top_n=5):
+    """
+    先选引流，再选主攻，最后补试验。
+    任何歌都不会因为"不够热"被剔除——热度低只是进不了引流组。
+    """
+    pool = sorted(songs, key=lambda s: s["total"], reverse=True)
+    taken = set()
+    roles = []
+
+    def pick(predicate, key, limit, role):
+        n = 0
+        for s in sorted([x for x in pool if x["name"] not in taken], key=key, reverse=True):
+            if n >= limit:
+                break
+            if predicate(s):
+                s = dict(s)
+                s["role"] = role
+                roles.append(s)
+                taken.add(s["name"])
+                n += 1
+        return n
+
+    # 主攻先选：既贴又热，这是内容支柱。先选它，避免高匹配的歌被引流组抢走。
+    got = pick(lambda s: (s["fit"] or 0) >= 70 and s["heat"] >= 60,
+               lambda s: s["total"], 2, "主攻")
+    if got == 0:
+        pick(lambda s: (s["fit"] or 0) >= 60,
+             lambda s: s["total"], 2, "主攻")
+
+    # 引流再选：热就够，匹配度不设门槛——热歌必须有名额
+    pick(lambda s: s["heat"] >= 65, lambda s: s["heat"], 2, "引流")
+
+    # 试验款：匹配高但热度低，用来差异化试水
+    pick(lambda s: True, lambda s: (s["fit"] or 0) - 0.45 * s["heat"], 1, "试验")
+
+    # 名额没用满就按总分补齐
+    while len(roles) < top_n and len(taken) < len(pool):
+        rest = [x for x in pool if x["name"] not in taken]
+        if not rest:
+            break
+        s = dict(rest[0])
+        s["role"] = "补充"
+        roles.append(s)
+        taken.add(s["name"])
+
+    return roles[:top_n]
+
+
+# ----------------------------------------------------------------------
+# 渲染
+# ----------------------------------------------------------------------
+ROLE_HINT = {
+    "引流": "蹭热度用，别当主打",
+    "主攻": "主力，建议排本周第一条",
+    "试验": "低成本试方向，成了再加码",
+    "补充": "名额没满，按总分补位",
+}
+
+NUM = "①②③④⑤⑥⑦⑧⑨⑩"
+
+
+def render(songs, total_cands, missing_tags):
+    active = [s for s in songs if s.get("role")]
+    head = f"**选题雷达 · 今日 {len(active)} 首**"
+    if total_cands > len(active):
+        head += f" · 候选 {total_cands} 首，已选 {len(active)}"
+    blocks = [head]
+
+    for i, s in enumerate(songs):
+        mark = NUM[i] if i < len(NUM) else f"{i + 1}."
+        title = f"{mark} {s['role']} · {s['name']}"
+        if s["singer"]:
+            title += f"（{s['singer']}）"
+        blocks.append(f"**{title}**  {s['total']:.0f}分")
+
+        bits = []
+        if s.get("prev"):
+            bits.append(f"已推{s['prev']}次")
+        if s.get("fit_unknown"):
+            bits.append("匹配 待标注")
+        else:
+            bits.append(f"匹配 {s['fit']:.0f}")
+        bits.append(f"热度 {s['heat']:.0f}")
+        bits.append(f"可唱 {s['play']:.0f}")
+        line = " ｜ ".join(bits)
+
+        hint = ROLE_HINT.get(s["role"], "")
+        if s["role"] == "引流":
+            if (s["fit"] or 0) >= 78:
+                hint = "既热又贴，优先唱这首"
+            elif (s["fit"] or 0) >= 55:
+                hint = "蹭热度用，别当主打"
+            else:
+                hint = "只缺口播量就唱，别投入太多制作"
+        if s["tags"]:
+            line += f"\n\n标签 {'/'.join(s['tags'])}"
+        blocks.append(line + f" ｜ {hint}")
+
+    if missing_tags:
+        blocks.append(f"待补标签 {missing_tags} 首，补了匹配分才准")
+
+    return "\n\n".join(blocks)
+
+
+# ----------------------------------------------------------------------
+# 主流程
+# ----------------------------------------------------------------------
+def run(args):
+    vocab, weights, base, penalty, anchor_n = load_anchors()
+    db = load_db()
+    rows = parse_candidates(vocab)
+
+    if not rows:
+        title = "选题雷达｜候选池空的"
+        body = (
+            "**今天没有候选**\n\n"
+            "在仓库的 `candidates.txt` 里按这个格式加几行：\n\n"
+            "`歌名 | 歌手 | 标签 | 备注`\n\n"
+            f"标签从这 {len(vocab)} 个词里选：{'、'.join(vocab[:12])}…\n\n"
+            "备注随手写，比如「刷到好几次」「大号都在唱」「低粉爆款」"
+        )
+        return finish(args, title, body, [], 0, 0)
+
+    songs, missing = [], []
+    prev_counts = load_prev_counts()
+    for r in rows:
+        entry = db.get(r["name"], {})
+        tags = r["tags"] or entry.get("tags", [])
+        fit = fit_score(tags, weights, base, penalty)
+        unknown = fit is None
+        if unknown:
+            missing.append(r["name"])
+            fit = 55.0  # 待标注时给中性分，不冤枉也不抬高
+        s = dict(r)
+        s["fit_unknown"] = unknown
+        s["tags"] = tags
+        s["fit"] = round(fit, 1)
+        s["heat"] = heat_score(tags, r["note"])
+        s["play"] = play_score(tags, entry)
+        s["comp"] = comp_score(r["note"])
+        base_total = total_score(s["fit"], s["heat"], s["play"], s["comp"])
+        # 推过的歌自动降权，保证候选池不清空也能轮换出新面孔
+        s["prev"] = prev_counts.get(r["name"], 0)
+        s["base_total"] = base_total
+        s["total"] = round(base_total - min(24.0, 8.0 * s["prev"]), 1)
+        songs.append(s)
+
+    picked = assign_roles(songs, args.top)
+    title = f"选题雷达｜{picked[0]['name']}" if picked else "选题雷达"
+    if len(picked) > 1:
+        title = f"选题雷达｜{picked[0]['name']} 等 {len(picked)} 首"
+
+    body = render(picked, len(songs), len(missing))
+    return finish(args, title, body, picked, len(songs), len(missing))
+
+
+def finish(args, title, body, picked, total_cands, missing):
+    if args.dry_run:
+        print(f"[推送标题] {title}\n")
+        print(body)
+        print("\n" + "-" * 52 + "\n[dry-run] 未推送")
+        return
+
+    cfg = load_config()
+    sent = push(args.push, cfg, title, body)
+
+    record = {
+        "logged_at": dt.datetime.now(TZ).strftime("%Y-%m-%d %H:%M"),
+        "candidates": total_cands,
+        "picked": [
+            {"name": s["name"], "role": s["role"], "total": s["total"], "fit": s["fit"]}
+            for s in picked
+        ],
+        "channel": sent,
+    }
+    try:
+        with open(HISTORY_PATH, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except Exception as e:
+        print("[历史写入失败]", e)
+
+    if sent == "failed":
+        raise SystemExit("[!] 推送失败，检查 SERVERCHAN_KEY")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="选题雷达：从候选池挑 5 首翻唱备选")
+    ap.add_argument("--top", type=int, default=5, help="推几首，默认 5")
+    ap.add_argument("--push", help="推送通道，默认读 config.json")
+    ap.add_argument("--dry-run", action="store_true", help="只打印不推送")
+    ap.add_argument("--list-tags", action="store_true", help="打印可用标签词表")
+    args = ap.parse_args()
+
+    if args.list_tags:
+        vocab, weights, base, penalty, n = load_anchors()
+        print(f"锚点 {n} 首，标签词表：")
+        for i in range(0, len(vocab), 6):
+            print("  " + "  ".join(vocab[i:i + 6]))
+        print("\n标签权重（越高越代表她的风格内核）：")
+        for t, w in sorted(weights.items(), key=lambda x: -x[1]):
+            print(f"  {t:<8}{w:.2f}")
+        return
+
+    run(args)
+
+
+if __name__ == "__main__":
+    main()
