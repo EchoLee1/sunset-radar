@@ -1,0 +1,48 @@
+name: song-radar
+
+on:
+  schedule:
+    - cron: '10 12 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: song-radar
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 准备 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 生成并推送选题
+        env:
+          PUSH_CHANNEL: serverchan
+          SERVERCHAN_KEY: ${{ secrets.SERVERCHAN_KEY }}
+        run: python song_radar.py
+
+      - name: 把历史记录写回仓库
+        if: always()
+        run: |
+          git config user.name  "sunset-radar-bot"
+          git config user.email "bot@users.noreply.github.com"
+          if [ -s song_history.jsonl ]; then
+            git add song_history.jsonl
+          fi
+          if git diff --cached --quiet; then
+            echo "无新记录"
+          else
+            git commit -m "log(song): $(date -u '+%Y-%m-%d %H:%M')Z"
+            git push
+          fi
