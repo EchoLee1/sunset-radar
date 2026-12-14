@@ -1,0 +1,27 @@
+{
+  "view": "laoyuhe",
+  "viewpoints": {
+    "laoyuhe": {
+      "name": "捞鱼河湿地公园",
+      "lat": 24.819,
+      "lon": 102.771,
+      "horizon_deg": 1.6,
+      "note": "向西隔滇池望西山，山脊约 1.6°，太阳比天文日落早约 8 分钟落下"
+    },
+    "dounan": {
+      "name": "斗南湿地公园",
+      "lat": 24.8943,
+      "lon": 102.7689,
+      "horizon_deg": 1.9,
+      "note": "距西山略远但山脊更高，遮蔽约 1.9°"
+    }
+  },
+  "reserve_minutes": 10,
+  "push": {
+    "channel": "console",
+    "pushplus_token": "",
+    "serverchan_key": "",
+    "wecom_webhook": "",
+    "bark_url": ""
+  }
+}
