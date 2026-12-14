@@ -341,6 +341,8 @@ def render(songs, total_cands, missing_tags, warnings=None):
         bits.append(f"热度 {s['heat']:.0f}")
         if not s.get("fit_guess"):
             bits.append(f"可唱 {s['play']:.0f}")
+        if s.get("is_new"):
+            bits.append("新进榜")
         if s.get("topic_n"):
             bits.append(f"话题{s['topic_n']}条")
         if s.get("users") is not None:
@@ -382,6 +384,7 @@ def render(songs, total_cands, missing_tags, warnings=None):
 # ----------------------------------------------------------------------
 DX_BASE = "https://api.dataxapi.com/v1"
 SNAP_PATH = os.path.join(BASE, "music_snapshots.json")
+CHART_PATH = os.path.join(BASE, "chart_daily.json")
 ACC_PATH = os.path.join(BASE, "account_snapshots.json")
 
 # 歌名里出现这些字，大概率是怀旧/自然/情感类，贴近她的声线。
@@ -417,6 +420,27 @@ def dx_get(path, params, key, timeout=40):
             f"{path} -> {raw.get('code')}: {raw.get('message_zh') or raw.get('message')}"
         )
     return raw
+
+
+def chart_new_flags(ids, today):
+    """昨天榜上没有、今天出现的歌 = 正在冒头，比存量排名更早一步。"""
+    hist = {}
+    if os.path.exists(CHART_PATH):
+        try:
+            with open(CHART_PATH, "r", encoding="utf-8") as f:
+                hist = json.load(f)
+        except Exception:
+            hist = {}
+    prev_dates = [d for d in sorted(hist) if d < today]
+    new = set() if prev_dates else set(ids)
+    if prev_dates:
+        new = set(ids) - set(hist[prev_dates[-1]])
+    hist[today] = list(ids)
+    keep = sorted(hist)[-60:]
+    hist = {k: hist[k] for k in keep}
+    with open(CHART_PATH, "w", encoding="utf-8") as f:
+        json.dump(hist, f, ensure_ascii=False)
+    return new
 
 
 def load_snaps():
@@ -461,8 +485,10 @@ def fetch_douyin(key, max_songs=20, verbose=True):
     items = (chart.get("data") or {}).get("items") or []
     total_heat = [it.get("heat") or 0 for it in items] or [1]
     hmax = max(total_heat) or 1
+    today0 = dt.datetime.now(TZ).date().isoformat()
+    new_ids = chart_new_flags([str(it.get("id")) for it in items], today0)
     if verbose:
-        print(f"[音乐榜] 取到 {len(items)} 首")
+        print(f"[音乐榜] 取到 {len(items)} 首，其中新进榜 {len(new_ids)} 首")
 
     before = len(items)
     def _is_inst(it):
@@ -507,6 +533,7 @@ def fetch_douyin(key, max_songs=20, verbose=True):
             "duration": dur,
             "growth": growth_of(snaps, today, sid, users),
             "hint": name_hint(name),
+            "is_new": sid in new_ids,
         })
 
     save_snaps(snaps, today, table)
@@ -624,7 +651,7 @@ def clean_tag(t):
     return t.strip()
 
 
-def fetch_topic_songs(key, topic_ids, pages=3, verbose=True):
+def fetch_topic_songs(key, topic_ids, pages=3, days=10, verbose=True):
     """
     从话题页抓高赞视频，把每条视频的话题标签当成"歌名"候选，按出现次数聚合。
     抖音的话题标签里通常就含歌名（#北京欢迎你 #下个路口见），比解析视频标题靠谱。
@@ -633,13 +660,20 @@ def fetch_topic_songs(key, topic_ids, pages=3, verbose=True):
     for tid in topic_ids:
         cursor = None
         for _ in range(pages):
-            params = {"id": tid, "sort": "popular", "view": "standard"}
+            params = {"id": tid, "sort": "latest", "view": "standard"}
             if cursor:
                 params["cursor"] = cursor
             d = dx_get("/douyin/hashtags/videos/list", params, key)
             data = d.get("data") or {}
             items = data.get("items") or []
+            cutoff = dt.datetime.now(TZ) - dt.timedelta(days=days)
             for it in items:
+                ts = it.get("published_at") or ""
+                try:
+                    if dt.datetime.fromisoformat(ts.replace("Z", "+00:00")) < cutoff:
+                        continue
+                except Exception:
+                    pass
                 likes = (it.get("metrics") or {}).get("likes") or 0
                 author = (it.get("author") or {}).get("name") or ""
                 for tag in (it.get("hashtags") or []):
@@ -692,7 +726,10 @@ def douyin_songs(key, max_songs=20, topic_ids=None, topic_pages=3):
             heat = r["heat_norm"]
         else:
             heat = clamp(45.0 + g / 2.0) if g > 0 else clamp(40.0 + g)
+        if r.get("is_new"):
+            heat = clamp(heat + 22)
         s = {
+            "is_new": r.get("is_new"),
             "name": r["name"],
             "singer": r["artist"],
             "tags": [],
