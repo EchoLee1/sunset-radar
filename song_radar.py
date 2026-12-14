@@ -29,7 +29,10 @@ import json
 import os
 import re
 import sys
+import urllib.parse
+import urllib.request
 import datetime as dt
+import math
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, BASE)
@@ -150,7 +153,9 @@ def judge(s):
         bits.append("风格不合")
 
     h = s["heat"]
-    if h >= 80:
+    if s.get("growth") is None and s.get("fit_guess"):
+        bits.append("榜单靠前" if h >= 80 else ("榜单中游" if h >= 55 else "榜单靠后"))
+    elif h >= 80:
         bits.append("正在起量")
     elif h >= 65:
         bits.append("有一定热度")
@@ -163,7 +168,7 @@ def judge(s):
         bits.append("音域有风险")
     if s["comp"] >= 80:
         bits.append("竞争小")
-    elif s["comp"] < 45:
+    elif s["comp"] < 20:
         bits.append("大号唱遍了")
     return "，".join(bits)
 
@@ -292,6 +297,8 @@ def assign_roles(songs, top_n=5):
         p["role"] = label_role(p)
     if picked and picked[0]["role"] == "主攻":
         picked[0]["role"] = "首推"
+    order = {"首推": 0, "主攻": 1, "引流": 2, "试验": 3, "备用": 4}
+    picked.sort(key=lambda s: (order.get(s["role"], 9), -s["total"]))
     return picked
 
 
@@ -332,7 +339,13 @@ def render(songs, total_cands, missing_tags, warnings=None):
         else:
             bits.append(f"匹配 {s['fit']:.0f}")
         bits.append(f"热度 {s['heat']:.0f}")
-        bits.append(f"可唱 {s['play']:.0f}")
+        if not s.get("fit_guess"):
+            bits.append(f"可唱 {s['play']:.0f}")
+        if s.get("users") is not None:
+            bits.append(f"使用{int(s['users'])}")
+        if s.get("growth") is not None:
+            g = s["growth"]
+            bits.append(f"日均{g:+.0f}" if abs(g) >= 1 else "日均~0")
         if s.get("prev"):
             bits.append(f"已推{s['prev']}次")
         blocks.append(" ｜ ".join(bits))
@@ -363,11 +376,194 @@ def render(songs, total_cands, missing_tags, warnings=None):
 
 
 # ----------------------------------------------------------------------
+# 抖音数据源（DataXAPI）
+# ----------------------------------------------------------------------
+DX_BASE = "https://api.dataxapi.com/v1"
+SNAP_PATH = os.path.join(BASE, "music_snapshots.json")
+
+# 歌名里出现这些字，大概率是怀旧/自然/情感类，贴近她的声线。
+# 很粗，但作为第一层过滤够用，最终由人拍板。
+FIT_WORDS = ("花 月 雨 雪 风 云 山 海 天 星 光 秋 春 冬 夏 夜 灯 路 桥 河 湖 树 叶 "
+             "故 旧 前 那 时 岁 月 人 间 远 方 归 家 乡 童 老 念 想 等 别 离 梦 唱").split()
+BAD_WORDS = ("Remix remix 电音 DJ dj 说唱 Rap rap 摇滚 燃 蹦 嗨 舞 "
+             "伴奏 纯享 剪辑版 加速 降速 抖音热歌").split()
+
+
+def name_hint(name):
+    """只用歌名猜风格，命中正面意象字多则高。返回 0-100。"""
+    s = name or ""
+    hit = sum(1 for w in FIT_WORDS if w in s)
+    score = min(100.0, 35.0 + hit * 18.0)
+    if any(w in s for w in BAD_WORDS):
+        score *= 0.45
+    return score
+
+
+def dx_get(path, params, key, timeout=40):
+    url = DX_BASE + path + "?" + urllib.parse.urlencode(params)
+    req = urllib.request.Request(url, headers={"Authorization": "Bearer " + key})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        raw = json.loads(r.read().decode("utf-8"))
+    if raw.get("code") != "ok":
+        raise RuntimeError(
+            f"{path} -> {raw.get('code')}: {raw.get('message_zh') or raw.get('message')}"
+        )
+    return raw
+
+
+def load_snaps():
+    if not os.path.exists(SNAP_PATH):
+        return {}
+    try:
+        with open(SNAP_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_snaps(snaps, today, table):
+    snaps[today] = table
+    keep = sorted(snaps)[-60:]
+    snaps = {k: snaps[k] for k in keep}
+    with open(SNAP_PATH, "w", encoding="utf-8") as f:
+        json.dump(snaps, f, ensure_ascii=False, indent=0)
+    return snaps
+
+
+def growth_of(snaps, today, sid, users):
+    """跟最近一个有记录的历史日期比，算平均每天新增使用人数。"""
+    if users is None:
+        return None
+    dates = [d for d in sorted(snaps) if d < today and str(sid) in snaps[d]]
+    if not dates:
+        return None
+    d0 = dates[-1]
+    try:
+        days = (dt.date.fromisoformat(today) - dt.date.fromisoformat(d0)).days
+    except Exception:
+        return None
+    if days <= 0:
+        return None
+    return (users - snaps[d0][str(sid)]) / days
+
+
+def fetch_douyin(key, max_songs=20, verbose=True):
+    """拉音乐榜 → 按歌名粗筛 → 逐首查使用人数 → 和快照比算增速。"""
+    chart = dx_get("/douyin/trends/list", {"board": "music", "view": "full"}, key)
+    items = (chart.get("data") or {}).get("items") or []
+    total_heat = [it.get("heat") or 0 for it in items] or [1]
+    hmax = max(total_heat) or 1
+    if verbose:
+        print(f"[音乐榜] 取到 {len(items)} 首")
+
+    ranked = sorted(items, key=lambda it: (name_hint(it.get("name")), it.get("heat") or 0),
+                    reverse=True)
+    picked = ranked[:max_songs]
+
+    today = dt.datetime.now(TZ).date().isoformat()
+    snaps = load_snaps()
+    table, songs = {}, []
+
+    for it in picked:
+        sid = str(it.get("id") or "")
+        if not sid:
+            continue
+        name = it.get("name") or ""
+        users, dur = None, None
+        try:
+            m = dx_get("/douyin/music/get", {"id": sid, "view": "compact"}, key)
+            mi = (m.get("data") or {}).get("item") or {}
+            users = mi.get("users")
+            dur = mi.get("duration")
+        except Exception as e:
+            if verbose:
+                print("  [详情失败]", name, e)
+        if users is not None:
+            table[sid] = users
+        songs.append({
+            "id": sid,
+            "name": name,
+            "artist": (it.get("ext") or {}).get("artist") or "",
+            "heat": it.get("heat") or 0,
+            "heat_norm": 100.0 * (it.get("heat") or 0) / hmax,
+            "users": users,
+            "duration": dur,
+            "growth": growth_of(snaps, today, sid, users),
+            "hint": name_hint(name),
+        })
+
+    save_snaps(snaps, today, table)
+    return songs
+
+
+def douyin_songs(key, max_songs=20):
+    """把抖音数据转成打分模型认识的结构。"""
+    raw = fetch_douyin(key, max_songs)
+    out = []
+    for r in raw:
+        users = r["users"] or 0
+        g = r["growth"]
+        # 使用人数越多，说明大号已经唱遍，竞争越大
+        comp = clamp(100.0 - 16.0 * math.log10(users + 1)) if users else 55.0
+        # 增速优先，没有历史时退回榜单热度
+        if g is None:
+            heat = r["heat_norm"]
+        else:
+            heat = clamp(45.0 + g / 2.0) if g > 0 else clamp(40.0 + g)
+        s = {
+            "name": r["name"],
+            "singer": r["artist"],
+            "tags": [],
+            "note": "",
+            "fit": round(r["hint"], 1),
+            "fit_guess": True,
+            "fit_unknown": False,
+            "heat": round(heat, 1),
+            "play": 60.0,
+            "comp": round(comp, 1),
+            "users": r["users"],
+            "growth": g,
+            "duration": r["duration"],
+        }
+        # 饱和惩罚：使用人数超过 30 万的歌，想靠翻唱出头基本没位置
+        sat = 0.0
+        if users:
+            lg = math.log10(users)
+            if lg > 5.5:
+                sat = min(22.0, (lg - 5.5) * 22.0)
+        s["sat"] = round(sat, 1)
+        s["total"] = round(
+            total_score(s["fit"], s["heat"], s["play"], s["comp"]) - sat, 1)
+        s["prev"] = 0
+        out.append(s)
+    out.sort(key=lambda s: s["total"], reverse=True)
+    return out
+
+
+# ----------------------------------------------------------------------
 # 主流程
 # ----------------------------------------------------------------------
 def run(args):
     vocab, weights, base, penalty, anchor_n = load_anchors()
     db = load_db()
+
+    if args.source == "douyin":
+        cfg = load_config()
+        key = (os.environ.get("DATAXAPI_KEY") or "").strip() or cfg.get("dataxapi_key", "")
+        if not key:
+            raise SystemExit("缺少 DATAXAPI_KEY（环境变量或 config.json 的 dataxapi_key）")
+        songs = douyin_songs(key, args.max_songs)
+        if not songs:
+            raise SystemExit("抖音接口没有返回可用数据")
+        picked = assign_roles(songs, args.top)
+        warns = [
+            f"从抖音音乐榜 {len(songs)} 首里选出的，"
+            "风格是按歌名猜的，使用时看「使用人数」和「日均」两个数"
+        ]
+        title = f"选题雷达｜{picked[0]['name']} 等 {len(picked)} 首"
+        body = render(picked, len(songs), 0, warns)
+        return finish(args, title, body, picked, len(songs), 0)
+
     rows = parse_candidates(vocab)
 
     if not rows:
@@ -455,6 +651,10 @@ def finish(args, title, body, picked, total_cands, missing):
 def main():
     ap = argparse.ArgumentParser(description="选题雷达：从候选池挑 5 首翻唱备选")
     ap.add_argument("--top", type=int, default=5, help="推几首，默认 5")
+    ap.add_argument("--source", default="manual", choices=["manual", "douyin"],
+                    help="manual=读 candidates.txt；douyin=自动拉抖音音乐榜")
+    ap.add_argument("--max-songs", type=int, default=20,
+                    help="抖音模式下最多查几首的使用人数，每首 $0.002")
     ap.add_argument("--push", help="推送通道，默认读 config.json")
     ap.add_argument("--dry-run", action="store_true", help="只打印不推送")
     ap.add_argument("--list-tags", action="store_true", help="打印可用标签词表")
