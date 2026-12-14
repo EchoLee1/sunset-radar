@@ -341,6 +341,8 @@ def render(songs, total_cands, missing_tags, warnings=None):
         bits.append(f"热度 {s['heat']:.0f}")
         if not s.get("fit_guess"):
             bits.append(f"可唱 {s['play']:.0f}")
+        if s.get("topic_n"):
+            bits.append(f"话题{s['topic_n']}条")
         if s.get("users") is not None:
             bits.append(f"使用{int(s['users'])}")
         if s.get("growth") is not None:
@@ -398,8 +400,8 @@ DROP_WORDS = ("演奏", "伴奏", "纯音乐", "器乐", "钢琴", "古筝", "�
 def name_hint(name):
     """只用歌名猜风格，命中正面意象字多则高。返回 0-100。"""
     s = name or ""
-    hit = sum(1 for w in FIT_WORDS if w in s)
-    score = min(100.0, 35.0 + hit * 18.0)
+    hit = min(3, sum(1 for w in FIT_WORDS if w in s))  # 封顶，否则长标题必然满分
+    score = 35.0 + hit * 15.0
     if any(w in s for w in BAD_WORDS):
         score *= 0.45
     return score
@@ -463,8 +465,11 @@ def fetch_douyin(key, max_songs=20, verbose=True):
         print(f"[音乐榜] 取到 {len(items)} 首")
 
     before = len(items)
-    items = [it for it in items
-             if not any(w in (it.get("name") or "") for w in DROP_WORDS)]
+    def _is_inst(it):
+        blob = (it.get("name") or "") + (it.get("ext") or {}).get("artist", "")
+        return any(w in blob for w in DROP_WORDS)
+
+    items = [it for it in items if not _is_inst(it)]
     if verbose and before != len(items):
         print(f"[过滤] 剔掉 {before - len(items)} 首演奏/伴奏/纯音乐")
 
@@ -600,9 +605,82 @@ def account_report(key, ident, today):
     return line
 
 
-def douyin_songs(key, max_songs=20):
+TOPIC_NOISE = set(("翻唱 清唱 无声卡翻唱 无声卡清唱 无声卡清唱挑战 音乐现场 现场 完整版 "
+                   "合唱 接力 挑战 变装 打拳变装 好听 推荐 热门 cover Cover COVER 音乐 "
+                   "kpop Kpop 霉霉 日常 分享 抖音 唱歌 女声 男声 原声 片段 户外唱歌 "
+                   "医生日常 原相机 腿精 反差 真人真唱 唱歌给你听 翻唱歌曲 热门歌曲 "
+                   "爱音乐爱唱歌 零帧起手 平板支撑唱歌挑战 原视频 素人 无声卡 真唱").split())
+
+# 句尾这些赘词去掉后才是歌名，例如「当你翻唱」→「当你」
+TAG_SUFFIX = ("翻唱挑战", "清唱挑战", "翻唱", "清唱", "歌曲", "版本")
+
+
+def clean_tag(t):
+    t = (t or "").strip().lstrip("#")
+    for suf in TAG_SUFFIX:
+        if t.endswith(suf) and len(t) > len(suf) + 1:
+            t = t[: -len(suf)]
+            break
+    return t.strip()
+
+
+def fetch_topic_songs(key, topic_ids, pages=3, verbose=True):
+    """
+    从话题页抓高赞视频，把每条视频的话题标签当成"歌名"候选，按出现次数聚合。
+    抖音的话题标签里通常就含歌名（#北京欢迎你 #下个路口见），比解析视频标题靠谱。
+    """
+    agg = {}
+    for tid in topic_ids:
+        cursor = None
+        for _ in range(pages):
+            params = {"id": tid, "sort": "popular", "view": "standard"}
+            if cursor:
+                params["cursor"] = cursor
+            d = dx_get("/douyin/hashtags/videos/list", params, key)
+            data = d.get("data") or {}
+            items = data.get("items") or []
+            for it in items:
+                likes = (it.get("metrics") or {}).get("likes") or 0
+                author = (it.get("author") or {}).get("name") or ""
+                for tag in (it.get("hashtags") or []):
+                    if (tag or "").strip().lstrip("#") in TOPIC_NOISE:
+                        continue
+                    t = clean_tag(tag)
+                    if not t or t in TOPIC_NOISE or t == author:
+                        continue
+                    if any(w in t for w in ("抖音", "活动", "挑战", "计划", "大赛", "玩法", "企划")):
+                        continue
+                    if not (2 <= len(t) <= 12):
+                        continue
+                    a = agg.setdefault(t, {"name": t, "n": 0, "likes": 0})
+                    a["n"] += 1
+                    a["likes"] += likes
+            page = data.get("page") or {}
+            cursor = page.get("next_cursor")
+            if not cursor or not page.get("has_more"):
+                break
+        if verbose:
+            print(f"[话题 {tid}] 累计标签 {len(agg)} 个")
+    out = [v for v in agg.values() if v["n"] >= 2]
+    out.sort(key=lambda v: (v["n"], v["likes"]), reverse=True)
+    return out
+
+
+def douyin_songs(key, max_songs=20, topic_ids=None, topic_pages=3):
     """把抖音数据转成打分模型认识的结构。"""
     raw = fetch_douyin(key, max_songs)
+    if topic_ids:
+        seen = {(r["name"] or "").strip() for r in raw}
+        for t in fetch_topic_songs(key, topic_ids, topic_pages):
+            if t["name"] in seen:
+                continue
+            raw.append({
+                "id": None, "name": t["name"], "artist": "",
+                "heat": t["likes"] // max(1, t["n"]),
+                "heat_norm": min(100.0, 40.0 + t["n"] * 15.0),
+                "users": None, "duration": None, "growth": None,
+                "hint": name_hint(t["name"]), "topic_n": t["n"],
+            })
     out = []
     for r in raw:
         users = r["users"] or 0
@@ -656,13 +734,14 @@ def run(args):
         key = (os.environ.get("DATAXAPI_KEY") or "").strip() or cfg.get("dataxapi_key", "")
         if not key:
             raise SystemExit("缺少 DATAXAPI_KEY（环境变量或 config.json 的 dataxapi_key）")
-        songs = douyin_songs(key, args.max_songs)
+        songs = douyin_songs(key, args.max_songs,
+                             cfg.get("topic_ids") or [], args.topic_pages)
         if not songs:
             raise SystemExit("抖音接口没有返回可用数据")
         picked = assign_roles(songs, args.top)
         warns = [
-            f"从抖音音乐榜 {len(songs)} 首里选出的，"
-            "风格是按歌名猜的，使用时看「使用人数」和「日均」两个数"
+            f"音乐榜 + 话题页共 {len(songs)} 首候选，"
+            "风格按歌名猜，重点看「使用人数」「日均」「话题几条」"
         ]
         acc = cfg.get("douyin_account", "")
         if acc:
@@ -772,6 +851,8 @@ def main():
                     help="manual=读 candidates.txt；douyin=自动拉抖音音乐榜")
     ap.add_argument("--max-songs", type=int, default=20,
                     help="抖音模式下最多查几首的使用人数，每首 $0.002")
+    ap.add_argument("--topic-pages", type=int, default=3,
+                    help="每个话题翻几页，每页 10 条、$0.002")
     ap.add_argument("--push", help="推送通道，默认读 config.json")
     ap.add_argument("--dry-run", action="store_true", help="只打印不推送")
     ap.add_argument("--list-tags", action="store_true", help="打印可用标签词表")

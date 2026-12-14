@@ -24,5 +24,18 @@
     "wecom_webhook": "",
     "bark_url": ""
   },
-  "douyin_account": "https://www.douyin.com/user/MS4wLjABAAAAQubaIjLNssV900IDWE8i4ghzwPtnnPXRXBh9HtEhtBotPUbA9JhRpnHICFY6gC4g"
+  "douyin_account": "https://www.douyin.com/user/MS4wLjABAAAAQubaIjLNssV900IDWE8i4ghzwPtnnPXRXBh9HtEhtBotPUbA9JhRpnHICFY6gC4g",
+  "topic_ids": [
+    1562107287145474,
+    1587370929370125,
+    1688420982310926,
+    7321210015082104866
+  ],
+  "topic_pages": 3,
+  "topic_names": [
+    "#翻唱",
+    "#无声卡清唱",
+    "#无声卡清唱挑战",
+    "#好歌分享官"
+  ]
 }
