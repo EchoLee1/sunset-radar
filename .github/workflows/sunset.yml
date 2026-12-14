@@ -1,0 +1,64 @@
+name: sunset-radar
+
+on:
+  schedule:
+    - cron: '20 8 * * *'
+    - cron: '0 12 * * *'
+  workflow_dispatch:
+    inputs:
+      slot:
+        description: 'preview=报明天 / confirm=报今天'
+        required: true
+        default: 'confirm'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sunset-radar
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 准备 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 判断本次跑哪个时段
+        id: pick
+        run: |
+          if [ -n "${{ github.event.inputs.slot }}" ]; then
+            echo "slot=${{ github.event.inputs.slot }}" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event.schedule }}" = "0 12 * * *" ]; then
+            echo "slot=preview" >> "$GITHUB_OUTPUT"
+          else
+            echo "slot=confirm" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 生成并推送提醒
+        env:
+          PUSH_CHANNEL: pushplus
+          PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+        run: python sunset_radar.py --slot ${{ steps.pick.outputs.slot }}
+
+      - name: 把历史记录写回仓库
+        run: |
+          git config user.name  "sunset-radar-bot"
+          git config user.email "bot@users.noreply.github.com"
+          if [ -s history.jsonl ]; then
+            git add history.jsonl
+            if git diff --cached --quiet; then
+              echo "无新记录"
+            else
+              git commit -m "log: $(date -u '+%Y-%m-%d %H:%M')Z"
+              git push
+            fi
+          fi
