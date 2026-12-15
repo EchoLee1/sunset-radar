@@ -371,7 +371,10 @@ def render(songs, total_cands, missing_tags, warnings=None):
             else:
                 hint = "这批里最好的，但风格不算贴，谨慎排第一"
 
-        blocks.append(f"{judge(s)}，{hint}")
+        tail = f"{judge(s)}，{hint}"
+        if s.get("why"):
+            tail = f"「{s['why']}」{tail}"
+        blocks.append(tail)
 
     if missing_tags:
         blocks.append(f"待补标签 {missing_tags} 首，补了匹配分才准")
@@ -701,6 +704,101 @@ def fetch_topic_songs(key, topic_ids, pages=3, days=10, verbose=True):
     return out
 
 
+LLM_CACHE_PATH = os.path.join(BASE, "llm_scores.json")
+DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
+
+LLM_SYSTEM = (
+    "你是抖音翻唱博主的选题顾问。博主是治愈系女声，27万粉，擅长都市民谣、怀旧抒情，"
+    "以吉他或钢琴伴奏为主，慢速或中速。她的爆款是《遗憾》《鲁冰花》《岁月里的花》"
+    "《如果有来生》《道别是一件难事》。她不会粤语。"
+    "评估每首歌适不适合她翻唱，给 fit 分（0-100 整数）："
+    "85-100 高度贴合（民谣/抒情/怀旧/治愈，温柔女声，慢中速）；"
+    "60-84 接近（流行抒情、独立民谣）；"
+    "40-59 一般；"
+    "0-39 不贴合（说唱、摇滚、电音、快歌、网络伤感口水歌、民族风、儿歌、DJ版）。"
+    "粤语歌 fit 上限 45 且在 why 里写“粤语”。"
+    "只输出 JSON 数组，不要任何解释。每项格式："
+    '{"name":"歌名","fit":整数,"genre":"不超过6字的曲风",'
+    '"lang":"zh 或 cantonese 或 other","why":"不超过14字的理由"}'
+)
+
+
+def load_llm_cache():
+    if not os.path.exists(LLM_CACHE_PATH):
+        return {}
+    try:
+        with open(LLM_CACHE_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_llm_cache(cache):
+    with open(LLM_CACHE_PATH, "w", encoding="utf-8") as f:
+        json.dump(cache, f, ensure_ascii=False, indent=0)
+
+
+def llm_judge(songs, api_key, model="deepseek-chat", batch=20):
+    """让大模型逐首判断适不适合她翻唱；结果缓存，避免每天重复付费。"""
+    cache = load_llm_cache()
+    todo = [s for s in songs if s["name"] not in cache]
+    for i in range(0, len(todo), batch):
+        chunk = todo[i:i + batch]
+        payload = {
+            "model": model,
+            "temperature": 0,
+            "messages": [
+                {"role": "system", "content": LLM_SYSTEM},
+                {"role": "user", "content": json.dumps(
+                    [{"name": s["name"], "artist": s.get("singer", "")} for s in chunk],
+                    ensure_ascii=False)},
+            ],
+        }
+        req = urllib.request.Request(
+            DEEPSEEK_URL,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json",
+                     "Authorization": "Bearer " + api_key},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=90) as r:
+            data = json.loads(r.read().decode("utf-8"))
+        text = (((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+        text = text.strip().strip("`")
+        if text.startswith("json"):
+            text = text[4:].strip()
+        a, b = text.find("["), text.rfind("]")
+        items = json.loads(text[a:b + 1]) if a >= 0 and b > a else []
+        for it in items:
+            nm = (it.get("name") or "").strip()
+            if nm:
+                cache[nm] = {
+                    "fit": float(it.get("fit", 50)),
+                    "genre": it.get("genre", ""),
+                    "lang": it.get("lang", "zh"),
+                    "why": it.get("why", ""),
+                }
+        save_llm_cache(cache)
+
+    for s in songs:
+        c = cache.get(s["name"])
+        if c and c.get("fit") is not None:
+            s["fit"] = round(clamp(float(c["fit"])), 1)
+            s["fit_guess"] = False
+            s["why"] = c.get("why", "")
+            s["genre"] = c.get("genre", "")
+            s["lang"] = c.get("lang", "zh")
+    return songs
+
+
+def apply_llm(songs, api_key):
+    llm_judge(songs, api_key)
+    for s in songs:
+        s["total"] = round(
+            total_score(s["fit"], s["heat"], s["play"], s["comp"]) - s.get("sat", 0.0), 1)
+    return songs
+
+
 def douyin_songs(key, max_songs=20, topic_ids=None, topic_pages=3):
     """把抖音数据转成打分模型认识的结构。"""
     raw = fetch_douyin(key, max_songs)
@@ -756,8 +854,48 @@ def douyin_songs(key, max_songs=20, topic_ids=None, topic_pages=3):
             total_score(s["fit"], s["heat"], s["play"], s["comp"]) - sat, 1)
         s["prev"] = 0
         out.append(s)
+    llm_key = (os.environ.get("DEEPSEEK_API_KEY") or "").strip()
+    if llm_key:
+        try:
+            apply_llm(out, llm_key)
+        except Exception as e:
+            print("[大模型打分失败]", e)
     out.sort(key=lambda s: s["total"], reverse=True)
     return out
+
+def render_raw(songs, top_n=10):
+    """B 方案：不打分、不排名，只把两路原始证据摆出来，由人挑。"""
+    topic = [s for s in songs if s.get("topic_n")]
+    chart = [s for s in songs if s.get("users") is not None]
+    topic.sort(key=lambda s: (s["topic_n"], s["heat"]), reverse=True)
+    chart.sort(key=lambda s: s["users"], reverse=True)
+
+    blocks = [f"**选题雷达 · 候选池（人工筛，共 {len(songs)} 首）**"]
+    blocks.append("这版不打分，只把证据摆出来。哪首对路由你判断。")
+
+    if topic:
+        blocks.append("**话题页反复出现**")
+        for i, s in enumerate(topic[:top_n // 2 + 2]):
+            mark = NUM[i] if i < len(NUM) else str(i + 1)
+            line = f"{mark} {s['name']}"
+            if s.get("singer"):
+                line += f"（{s['singer']}）"
+            blocks.append(f"{line} · {s['topic_n']} 条")
+
+    if chart:
+        blocks.append("**音乐榜使用量最大**")
+        for i, s in enumerate(chart[:top_n // 2 + 2]):
+            mark = NUM[i] if i < len(NUM) else str(i + 1)
+            line = f"{mark} {s['name']}"
+            if s.get("singer"):
+                line += f"（{s['singer']}）"
+            extra = f"使用 {int(s['users']):,}"
+            if s.get("growth") is not None:
+                extra += f" · 日均{s['growth']:+.0f}"
+            blocks.append(f"{line} · {extra}")
+
+    blocks.append("看到不对的告诉我歌名，我加进黑名单")
+    return "\n\n".join(blocks)
 
 
 # ----------------------------------------------------------------------
@@ -776,6 +914,10 @@ def run(args):
                              cfg.get("topic_ids") or [], args.topic_pages)
         if not songs:
             raise SystemExit("抖音接口没有返回可用数据")
+        if args.raw:
+            body = render_raw(songs, args.top)
+            title = f"选题雷达｜候选 {len(songs)} 首待筛"
+            return finish(args, title, body, [], len(songs), 0)
         picked = assign_roles(songs, args.top)
         warns = [
             f"音乐榜 + 话题页共 {len(songs)} 首候选，"
@@ -889,6 +1031,8 @@ def main():
                     help="manual=读 candidates.txt；douyin=自动拉抖音音乐榜")
     ap.add_argument("--max-songs", type=int, default=20,
                     help="抖音模式下最多查几首的使用人数，每首 $0.002")
+    ap.add_argument("--raw", action="store_true",
+                    help="不打分只列候选，人工筛")
     ap.add_argument("--topic-pages", type=int, default=3,
                     help="每个话题翻几页，每页 10 条、$0.002")
     ap.add_argument("--push", help="推送通道，默认读 config.json")
