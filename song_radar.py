@@ -1179,17 +1179,18 @@ def days_since(date_str, today=None):
 
 
 def time_score_of(days):
-    if days <= 3:
+    """4 天内满分（够她录完剪完发出来）；之后快速衰减。"""
+    if days <= 4:
         return 100.0
     if days <= 7:
-        return 85.0
+        return 80.0
+    if days <= 10:
+        return 60.0
     if days <= 14:
-        return 70.0
-    if days <= 21:
-        return 55.0
-    if days <= 30:
         return 40.0
-    return 25.0
+    if days <= 21:
+        return 20.0
+    return 10.0
 
 
 def lowfan_score_of(ratio, followers=0, likes=0):
@@ -1220,6 +1221,9 @@ def lowfan_score_of(ratio, followers=0, likes=0):
     return clamp(round(sc, 1))
 
 
+W_TIME, W_FIT, W_LOWFAN, W_CONSENSUS = 0.40, 0.25, 0.30, 0.05
+
+
 def rescore_peers(songs):
     """对标榜综合分 = 时间 40% + 适配 25% + 低粉高赞 30% + 共同翻唱 5%。"""
     today = dt.datetime.now(TZ).date()
@@ -1231,8 +1235,8 @@ def rescore_peers(songs):
                                             s.get("lowfan_followers") or 0,
                                             s.get("lowfan_likes") or 0)
         s["consensus"] = clamp(40.0 + 20.0 * (s.get("peers_n", 1) - 1))
-        s["total"] = round(0.40 * s["time_score"] + 0.25 * s["fit"]
-                           + 0.30 * s["lowfan_score"] + 0.05 * s["consensus"], 1)
+        s["total"] = round(W_TIME * s["time_score"] + W_FIT * s["fit"]
+                           + W_LOWFAN * s["lowfan_score"] + W_CONSENSUS * s["consensus"], 1)
     songs.sort(key=lambda x: x["total"], reverse=True)
     return songs
 
@@ -1242,13 +1246,14 @@ def llm_style_profile(api_key, obs):
     """从她最近作品的表现里提炼风格画像 + 搜索关键词。"""
     if not api_key or not obs:
         return {"keywords": [], "summary": ""}
-    obs_txt = "；".join(f"{o['song']} {o['likes']}赞" for o in obs)
-    sys_msg = ("你是抖音翻唱选题顾问。根据博主最近作品的歌名和点赞，判断她当前流量好的作品有什么共性"
-               "（年代、曲风、题材、传唱度），并给出 3 个用于在抖音搜索同类歌曲的中文关键词（2-4字）。"
-               "只输出 JSON：{\"keywords\":[\"..\",\"..\",\"..\"],\"summary\":\"不超过20字\"}")
+    obs_txt = "；".join(f"{o['song']} {o['likes']}赞({o.get('date','')})" for o in obs)
+    sys_msg = ("你是抖音翻唱选题顾问。下面是这位博主近10天点赞最高的3首作品。"
+               "请逐首判断风格（年代、题材、传唱度），再归纳共同画像；"
+               "如果这3首风格不同，搜索关键词要覆盖不同方向，不能只围绕其中一首。"
+               "输出 JSON：{\"styles\":[\"曲风1\",\"曲风2\"],\"keywords\":[\"词1\",\"词2\",\"词3\"],\"summary\":\"不超过24字\"}")
     payload = {"model": "deepseek-chat", "temperature": 0,
                "messages": [{"role": "system", "content": sys_msg},
-                            {"role": "user", "content": "最近作品：" + obs_txt}]}
+                            {"role": "user", "content": "近10天点赞最高的3首：" + obs_txt}]}
     req = urllib.request.Request(
         DEEPSEEK_URL, data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json", "Authorization": "Bearer " + api_key},
@@ -1263,7 +1268,8 @@ def llm_style_profile(api_key, obs):
         obj = json.loads(txt[a:b + 1]) if a >= 0 and b > a else {}
     except Exception:
         obj = {}
-    return {"keywords": obj.get("keywords") or [], "summary": obj.get("summary", "")}
+    return {"keywords": obj.get("keywords") or [], "styles": obj.get("styles") or [],
+            "summary": obj.get("summary", "")}
 
 
 def b_candidates(dx_key, llm_key, obs, exclude, max_kw=3):
@@ -1310,13 +1316,23 @@ def b_candidates(dx_key, llm_key, obs, exclude, max_kw=3):
     return prof, out
 
 
-def recent_obs(dx_key, account_link, llm_key, n=10):
-    """看她最近 N 条作品：歌名 + 点赞。"""
+def recent_obs(dx_key, account_link, llm_key, n=10, days=10, top=3):
+    """取她近 days 天内点赞最高的 top 首歌（不足 top 时退回最近 n 条里取）。"""
     items = fetch_videos(dx_key, account_link)
     items.sort(key=lambda x: str(x.get("published_at") or ""), reverse=True)
-    items = items[:n]
-    vids = []
+    today = dt.datetime.now(TZ).date()
+    recent = []
     for v in items:
+        d = str(v.get("published_at") or "")[:10]
+        try:
+            if (today - dt.date.fromisoformat(d)).days <= days:
+                recent.append(v)
+        except Exception:
+            pass
+    pool = recent if len(recent) >= top else items[:n]
+
+    vids = []
+    for v in pool:
         title = (v.get("title") or v.get("text") or "").strip()
         tags = " ".join(v.get("hashtags") or [])
         k = f"self|{title[:50]}|{str(v.get('published_at'))[:10]}"
@@ -1333,7 +1349,8 @@ def recent_obs(dx_key, account_link, llm_key, n=10):
         nm = (smap.get(v["key"]) or "").strip()
         if nm and nm not in ARTIST_NAMES:
             rows.append({"song": nm, "likes": v["likes"], "date": v["date"]})
-    return rows
+    rows.sort(key=lambda r: r["likes"], reverse=True)
+    return rows[:top]
 
 
 def llm_self_pick(api_key, obs, cands, n=5):
@@ -1346,10 +1363,12 @@ def llm_self_pick(api_key, obs, cands, n=5):
             s["self_score"] = round(s.get("fit", 50), 1)
             s["self_why"] = "候选不足或未启用大模型"
         return cands[:n]
-    sys_msg = ("你是抖音翻唱选题顾问。根据博主最近作品的表现，从候选歌里挑最适合她接下来翻唱的歌。"
+    sys_msg = ("你是抖音翻唱选题顾问。根据博主近10天点赞最高的3首歌的风格，从候选里挑最适合她翻唱的歌。"
+               "要求：5首要覆盖这几首歌代表的不同方向，不能5首全是同一类（例如全儿歌）；"
+               "每首的 why 要说明承接了哪一首/哪一种路线。"
                "只输出 JSON 数组，每项 {\"name\":\"歌名\",\"score\":0-100整数,\"why\":\"不超过16字理由\"}。"
                "歌名必须原样取自候选列表。")
-    user_msg = (f"她最近作品（歌名 + 点赞）：{obs_txt}。近{len(obs)}条平均赞 {avg}。"
+    user_msg = (f"她近10天点赞最高的{len(obs)}首：{obs_txt}。"
                 f"请从候选里挑 {n} 首，score 表示接续她近期路线的适配度。候选：{json.dumps(names, ensure_ascii=False)}")
     payload = {"model": "deepseek-chat", "temperature": 0,
                "messages": [{"role": "system", "content": sys_msg},
@@ -1516,6 +1535,9 @@ def run(args):
                 apply_llm(b_cands, llm_key)
             except Exception as e:
                 print("[大模型打分失败]", e)
+            good = [x for x in b_cands if x.get("fit", 0) >= 50]
+            if len(good) >= 5:
+                b_cands = good
         self_picks = llm_self_pick(llm_key, obs, b_cands, 5) if b_cands else []
 
         # C 区：candidates.txt 里用户自己填的歌
@@ -1547,19 +1569,21 @@ def run(args):
                                        "偏离她的风格，建议放弃")
 
         warns = [f"对标 {len(links)} 个博主，{len(songs)} 首被 ≥2 人唱过；"
-                 "A分 = 匹配40% + 时间25% + 低粉高赞25% + 共唱10%",
+                 f"A分 = 时间{W_TIME:.0%} + 匹配{W_FIT:.0%} + 低粉高赞{W_LOWFAN:.0%} + 共唱{W_CONSENSUS:.0%}",
                  "时间只算非置顶、赞≥最高赞1%的视频（封顶5000、保底1000）"]
         if prof.get("summary"):
-            warns.append(f"B榜画像：{prof['summary']}（关键词：{'、'.join(prof.get('keywords') or [])}）")
+            st = "／".join(prof.get("styles") or [])
+            warns.append(f"B榜画像：{prof['summary']}"
+                         + (f"（方向：{st}）" if st else "")
+                         + f"（关键词：{'、'.join(prof.get('keywords') or [])}）")
         if acc:
             try:
                 line = account_report(key, acc, dt.datetime.now(TZ).date().isoformat())
                 if line:
                     warns.append("账号 " + line)
                 if obs:
-                    top = max(obs, key=lambda o: o["likes"])
-                    avg = int(sum(o["likes"] for o in obs) / len(obs))
-                    warns.append(f"近{len(obs)}条：最高《{top['song']}》{top['likes']:,}赞 ｜ 均赞 {avg:,}")
+                    lst = " · ".join(f"《{o['song']}》{o['likes']:,}赞" for o in obs)
+                    warns.append(f"近10天最高赞 {len(obs)} 首：{lst}")
             except Exception as e:
                 print("[账号查询失败]", e)
 
