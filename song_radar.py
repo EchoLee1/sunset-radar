@@ -1330,10 +1330,16 @@ def llm_style_profile(api_key, obs):
             "summary": obj.get("summary", "")}
 
 
-def b_candidates(dx_key, llm_key, obs, exclude, max_kw=3):
+def b_candidates(dx_key, llm_key, obs, exclude, max_kw=5):
     """B 榜：按账号近期画像搜同类歌，独立于 A 榜候选。"""
     prof = llm_style_profile(llm_key, obs)
-    kws = (prof.get("keywords") or [])[:max_kw]
+    kws = list(prof.get("keywords") or [])
+    # 固定扩路词：把候选池撑大（尤其 B 榜门槛提到 70 之后）
+    for extra_kw in ("经典老歌", "童谣"):
+        if extra_kw not in kws:
+            kws.append(extra_kw)
+    kws = kws[:max_kw]
+    prof["keywords"] = kws
     if not kws:
         return prof, []
     vids = []
@@ -1705,7 +1711,7 @@ def run(args):
             st = "／".join(prof.get("styles") or [])
             warns.append(f"B榜画像：{prof['summary']}"
                          + (f"（方向：{st}）" if st else "")
-                         + "（3词分别搜再合并："
+                         + f"（{len(prof.get('keywords') or [])}词分别搜再合并："
                          + " / ".join(prof.get("keywords") or []) + "）")
         if acc:
             try:
