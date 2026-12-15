@@ -1662,7 +1662,9 @@ def finish(args, title, body, picked, total_cands, missing):
         "logged_at": dt.datetime.now(TZ).strftime("%Y-%m-%d %H:%M"),
         "candidates": total_cands,
         "picked": [
-            {"name": s["name"], "role": s["role"], "total": s["total"], "fit": s["fit"]}
+            {"name": s.get("name", ""),
+             "role": s.get("role", "自选" if "self_score" in s else "对标"),
+             "total": s.get("total", 0), "fit": s.get("fit", 0)}
             for s in picked
         ],
         "channel": sent,
