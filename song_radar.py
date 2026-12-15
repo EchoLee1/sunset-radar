@@ -328,7 +328,8 @@ def render(songs, total_cands, missing_tags, warnings=None):
 
     for i, s in enumerate(songs):
         mark = NUM[i] if i < len(NUM) else f"{i + 1}."
-        title = f"{mark} {s['role']} · {s['name']}"
+        prefix = "自填 · " if s.get("manual") else ""
+        title = f"{mark} {s['role']} · {prefix}{s['name']}"
         if s["singer"]:
             title += f"（{s['singer']}）"
         blocks.append(f"**{title}**  {s['total']:.0f}分")
@@ -338,18 +339,23 @@ def render(songs, total_cands, missing_tags, warnings=None):
             bits.append("匹配 待标注")
         else:
             bits.append(f"匹配 {s['fit']:.0f}")
-        bits.append(f"热度 {s['heat']:.0f}")
-        if not s.get("fit_guess"):
-            bits.append(f"可唱 {s['play']:.0f}")
+        if s.get("era"):
+            bits.append(s["era"])
         if s.get("is_new"):
             bits.append("新进榜")
-        if s.get("topic_n"):
-            bits.append(f"话题{s['topic_n']}条")
         if s.get("users") is not None:
-            bits.append(f"使用{int(s['users'])}")
+            bits.append(f"使用 {int(s['users']):,}")
         if s.get("growth") is not None:
             g = s["growth"]
             bits.append(f"日均{g:+.0f}" if abs(g) >= 1 else "日均~0")
+            if s.get("users"):
+                bits.append(f"增速{g / s['users'] * 100:.1f}%/天")
+        if s.get("topic_n"):
+            extra = f"（近3天{s['topic_n3']}条）" if s.get("topic_n3") else ""
+            bits.append(f"近10天翻唱{s['topic_n']}条{extra}")
+        if s.get("topic_likes_max"):
+            mx = s["topic_likes_max"]
+            bits.append(f"单条最高赞{mx/10000:.1f}万" if mx >= 10000 else f"单条最高赞{mx}")
         if s.get("prev"):
             bits.append(f"已推{s['prev']}次")
         blocks.append(" ｜ ".join(bits))
@@ -370,6 +376,12 @@ def render(songs, total_cands, missing_tags, warnings=None):
                 hint = "可当本周主力"
             else:
                 hint = "这批里最好的，但风格不算贴，谨慎排第一"
+
+        if s.get("author_fans") is not None:
+            tag = "低粉高赞 · " if s.get("lowfan") else ""
+            blocks.append(
+                f"{tag}作者 {int(s['author_fans']):,} 粉 ｜ 该条 {int(s.get('best_likes', 0)):,} 赞"
+                f" ｜ 赞粉比 {s.get('lowfan_ratio', 0):.1f}")
 
         tail = f"{judge(s)}，{hint}"
         if s.get("why"):
@@ -694,9 +706,20 @@ def fetch_topic_songs(key, topic_ids, pages=3, days=10, verbose=True):
                         continue
                     if re.fullmatch(r"[A-Za-z0-9_.\- ]{1,14}", t):
                         continue
-                    a = agg.setdefault(t, {"name": t, "n": 0, "likes": 0})
+                    a = agg.setdefault(t, {"name": t, "n": 0, "likes": 0, "n3": 0,
+                                            "max_likes": 0, "best": None})
                     a["n"] += 1
                     a["likes"] += likes
+                    if likes > a["max_likes"]:
+                        a["max_likes"] = likes
+                        au = it.get("author") or {}
+                        a["best"] = {"likes": likes, "author_id": au.get("id"),
+                                     "author": au.get("name") or ""}
+                    try:
+                        if dt.datetime.fromisoformat(ts.replace("Z", "+00:00")) >= dt.datetime.now(TZ) - dt.timedelta(days=3):
+                            a["n3"] += 1
+                    except Exception:
+                        pass
             page = data.get("page") or {}
             cursor = page.get("next_cursor")
             if not cursor or not page.get("has_more"):
@@ -706,6 +729,59 @@ def fetch_topic_songs(key, topic_ids, pages=3, days=10, verbose=True):
     out = [v for v in agg.values() if v["n"] >= 2]
     out.sort(key=lambda v: (v["n"], v["likes"]), reverse=True)
     return out
+
+
+AUTHOR_CACHE_PATH = os.path.join(BASE, "author_fans.json")
+
+
+def load_author_cache():
+    if not os.path.exists(AUTHOR_CACHE_PATH):
+        return {}
+    try:
+        with open(AUTHOR_CACHE_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_author_cache(cache):
+    with open(AUTHOR_CACHE_PATH, "w", encoding="utf-8") as f:
+        json.dump(cache, f, ensure_ascii=False)
+
+
+def enrich_lowfan(key, songs, max_lookups=15):
+    """对入选歌曲，补查其最高赞翻唱视频作者的粉丝数，判断是否低粉高赞。"""
+    cache = load_author_cache()
+    used = 0
+    changed = False
+    for s in songs:
+        b = s.get("topic_best")
+        if not b or not b.get("author_id"):
+            continue
+        aid = b["author_id"]
+        fans = cache.get(aid)
+        if fans is None and used < max_lookups:
+            used += 1
+            try:
+                d = dx_get("/douyin/users/get", {"id": aid, "view": "compact"}, key)
+                it = (d.get("data") or {}).get("item") or {}
+                fans = (it.get("metrics") or {}).get("followers")
+                if fans is None:
+                    fans = it.get("followers")
+                cache[aid] = fans
+                changed = True
+            except Exception as e:
+                print("[作者粉丝查询失败]", e)
+                continue
+        if fans:
+            s["author_fans"] = fans
+            s["best_likes"] = b.get("likes") or 0
+            s["best_author"] = b.get("author") or ""
+            s["lowfan_ratio"] = round((b.get("likes") or 0) / max(fans, 1), 1)
+            s["lowfan"] = bool(fans <= 50000 and (b.get("likes") or 0) >= 10000)
+    if changed:
+        save_author_cache(cache)
+    return used
 
 
 LLM_CACHE_PATH = os.path.join(BASE, "llm_scores.json")
@@ -722,7 +798,7 @@ LLM_SYSTEM = (
     "0-39 不贴合（说唱、摇滚、电音、快歌、网络伤感口水歌、民族风、儿歌、DJ版）。"
     "粤语歌 fit 上限 45 且在 why 里写“粤语”。"
     "只输出 JSON 数组，不要任何解释。每项格式："
-    '{"name":"歌名","fit":整数,"genre":"不超过6字的曲风",'
+    '{"name":"歌名","fit":整数,"genre":"不超过6字的曲风","era":"新歌/近年/经典老歌",'
     '"lang":"zh 或 cantonese 或 other","why":"不超过14字的理由"}'
 )
 
@@ -779,6 +855,7 @@ def llm_judge(songs, api_key, model="deepseek-chat", batch=20):
                 cache[nm] = {
                     "fit": float(it.get("fit", 50)),
                     "genre": it.get("genre", ""),
+                    "era": it.get("era", ""),
                     "lang": it.get("lang", "zh"),
                     "why": it.get("why", ""),
                 }
@@ -791,6 +868,7 @@ def llm_judge(songs, api_key, model="deepseek-chat", batch=20):
             s["fit_guess"] = False
             s["why"] = c.get("why", "")
             s["genre"] = c.get("genre", "")
+            s["era"] = c.get("era", "")
             s["lang"] = c.get("lang", "zh")
     return songs
 
@@ -817,6 +895,8 @@ def douyin_songs(key, max_songs=20, topic_ids=None, topic_pages=3):
                 "heat_norm": min(100.0, 40.0 + t["n"] * 15.0),
                 "users": None, "duration": None, "growth": None,
                 "hint": name_hint(t["name"]), "topic_n": t["n"],
+                "topic_n3": t.get("n3", 0), "topic_likes_max": t.get("max_likes", 0),
+                "topic_best": t.get("best"),
             })
     out = []
     for r in raw:
@@ -828,7 +908,8 @@ def douyin_songs(key, max_songs=20, topic_ids=None, topic_pages=3):
         if g is None:
             heat = r["heat_norm"]
         else:
-            heat = clamp(50.0 + 12.0 * math.log10(1.0 + g)) if g > 0 else clamp(40.0 + g)
+            heat = clamp(45.0 + 10.0 * math.log10(1.0 + g)) if g > 0 else clamp(40.0 + g)
+            heat = min(heat, 92.0)
         if r.get("is_new"):
             heat = clamp(heat + 12)
         s = {
@@ -846,6 +927,10 @@ def douyin_songs(key, max_songs=20, topic_ids=None, topic_pages=3):
             "users": r["users"],
             "growth": g,
             "duration": r["duration"],
+            "topic_n": r.get("topic_n"),
+            "topic_n3": r.get("topic_n3", 0),
+            "topic_likes_max": r.get("topic_likes_max", 0),
+            "topic_best": r.get("topic_best"),
         }
         # 饱和惩罚：使用人数超过 30 万的歌，想靠翻唱出头基本没位置
         sat = 0.0
@@ -864,6 +949,12 @@ def douyin_songs(key, max_songs=20, topic_ids=None, topic_pages=3):
             apply_llm(out, llm_key)
         except Exception as e:
             print("[大模型打分失败]", e)
+    cfg = load_config()
+    black = {x.strip() for x in (cfg.get("blacklist") or []) if x.strip()}
+    junk_prefix = ("歌曲", "音乐", "热门", "翻唱", "伴奏")
+    out = [s for s in out
+           if s["name"] not in black
+           and not (s["name"].startswith(junk_prefix) and len(s["name"]) > 2)]
     out.sort(key=lambda s: s["total"], reverse=True)
     return out
 
@@ -918,11 +1009,42 @@ def run(args):
                              cfg.get("topic_ids") or [], args.topic_pages)
         if not songs:
             raise SystemExit("抖音接口没有返回可用数据")
+        # 把 candidates.txt 里用户自己填的歌并进候选池
+        manual_rows = parse_candidates(vocab)
+        have = {x["name"] for x in songs}
+        added = 0
+        for r in manual_rows:
+            if r["name"] in have:
+                continue
+            f = fit_score(r["tags"], weights, base, penalty) if r["tags"] else 55.0
+            s1 = dict(name=r["name"], singer=r["singer"], tags=r["tags"], note=r["note"],
+                      fit=round(f if f is not None else 55.0, 1),
+                      fit_guess=not bool(r["tags"]), fit_unknown=False,
+                      heat=heat_score(r["tags"], r["note"]), play=60.0, comp=55.0,
+                      users=None, growth=None, prev=0, manual=True, sat=0.0)
+            s1["total"] = round(
+                total_score(s1["fit"], s1["heat"], s1["play"], s1["comp"]), 1)
+            songs.append(s1)
+            have.add(r["name"])
+            added += 1
+        if added:
+            llm_key2 = (os.environ.get("DEEPSEEK_API_KEY") or "").strip()
+            if llm_key2:
+                try:
+                    apply_llm(songs, llm_key2)
+                except Exception as e:
+                    print("[大模型打分失败]", e)
         if args.raw:
             body = render_raw(songs, args.top)
             title = f"选题雷达｜候选 {len(songs)} 首待筛"
             return finish(args, title, body, [], len(songs), 0)
         picked = assign_roles(songs, args.top)
+        try:
+            used = enrich_lowfan(key, picked)
+            if used:
+                print(f"[低粉高赞] 补查作者粉丝 {used} 次")
+        except Exception as e:
+            print("[低粉高赞失败]", e)
         llm_on = any(s.get("why") for s in songs)
         if llm_on:
             tip = "匹配分由 DeepSeek 按她的风格判定，理由附在每首下面"
