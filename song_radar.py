@@ -1280,20 +1280,21 @@ def rescore_peers(songs):
 
 
 
-def llm_style_profile(api_key, obs):
-    """从她最近作品的表现里提炼风格画像 + 搜索关键词。"""
-    if not api_key or not obs:
-        return {"keywords": [], "summary": ""}
-    obs_txt = "；".join(f"{o['song']} {o['likes']}赞({o.get('date','')})" for o in obs)
-    sys_msg = ("你是抖音翻唱选题顾问。下面是这位博主近10天点赞最高的3首作品。"
-               "请逐首判断风格（年代、题材、传唱度），再归纳共同画像；"
-               "如果这3首风格不同，搜索关键词要覆盖不同方向，不能只围绕其中一首。"
-               "keywords 必须是抖音上真实有人搜的短词（2-4 个汉字，像话题标签），"
-               "例如：儿歌、童谣、怀旧金曲、经典老歌、民谣、离歌；"
-               "不要写描述句，不要并列组合，不要带年代或题材说明。"
-               "输出 JSON：{\"styles\":[\"曲风1\",\"曲风2\"],\"keywords\":[\"词1\",\"词2\",\"词3\"],\"summary\":\"不超过24字\"}")
+def _profile_call(api_key, obs_txt, strict_need=0, existing=None):
+    base_sys = ("你是抖音翻唱选题顾问。下面是这位博主近10天点赞最高的3首作品。"
+                "请逐首判断风格（年代、题材、传唱度），再归纳共同画像；"
+                "如果这3首风格不同，搜索关键词要覆盖不同方向，不能只围绕其中一首。"
+                "请给出 5 个用于抖音搜索同类歌曲的中文关键词："
+                "每个必须是抖音上真实有人搜的短词（2-4 个汉字，像话题标签），"
+                "例如：儿歌、童谣、怀旧金曲、经典老歌、民谣、离歌；"
+                "不要写描述句，不要并列组合，不要带年代或题材说明。"
+                "输出 JSON：{\"styles\":[\"曲风1\",\"曲风2\"],"
+                "\"keywords\":[\"词1\",\"词2\",\"词3\",\"词4\",\"词5\"],\"summary\":\"不超过24字\"}")
+    if strict_need > 0:
+        base_sys += ("上一次给的不够，必须再补 " + str(strict_need) + " 个新词，"
+                     "不能与已有词重复：" + "、".join(existing or []))
     payload = {"model": "deepseek-chat", "temperature": 0,
-               "messages": [{"role": "system", "content": sys_msg},
+               "messages": [{"role": "system", "content": base_sys},
                             {"role": "user", "content": "近10天点赞最高的3首：" + obs_txt}]}
     req = urllib.request.Request(
         DEEPSEEK_URL, data=json.dumps(payload).encode("utf-8"),
@@ -1306,39 +1307,48 @@ def llm_style_profile(api_key, obs):
         txt = txt[4:].strip()
     a, b = txt.find("{"), txt.rfind("}")
     try:
-        obj = json.loads(txt[a:b + 1]) if a >= 0 and b > a else {}
+        return json.loads(txt[a:b + 1]) if a >= 0 and b > a else {}
     except Exception:
-        obj = {}
-    raw_kw = obj.get("keywords") or []
-    kws = []
-    for k in raw_kw:
+        return {}
+
+
+def _clean_kws(obj, kws):
+    for k in (obj.get("keywords") or []):
         kk = re.sub(r"[\s#_\-、，,/]+", "", str(k or ""))
         if 2 <= len(kk) <= 4 and kk not in kws and re.fullmatch(r"[\u4e00-\u9fa5A-Za-z]+", kk):
             kws.append(kk)
-    for st in (obj.get("styles") or []):
-        if len(kws) >= 3:
+        if len(kws) >= 5:
             break
-        kk = re.sub(r"[^\u4e00-\u9fa5A-Za-z]", "", str(st or ""))[:4]
-        if len(kk) >= 2 and kk not in kws:
-            kws.append(kk)
-    for d in ("怀旧", "抒情", "民谣"):
-        if len(kws) >= 3:
-            break
-        if d not in kws:
-            kws.append(d)
-    return {"keywords": kws[:3], "styles": obj.get("styles") or [],
+    if len(kws) < 5:
+        for st in (obj.get("styles") or []):
+            kk = re.sub(r"[^\u4e00-\u9fa5A-Za-z]", "", str(st or ""))[:4]
+            if len(kk) >= 2 and kk not in kws:
+                kws.append(kk)
+            if len(kws) >= 5:
+                break
+    return kws
+
+
+def llm_style_profile(api_key, obs):
+    """从她最近作品的表现里提炼风格画像 + 固定 5 个搜索关键词（不足会追问补足）。"""
+    if not api_key or not obs:
+        return {"keywords": [], "styles": [], "summary": ""}
+    obs_txt = "；".join(f"{o['song']} {o['likes']}赞({o.get('date','')})" for o in obs)
+    obj = _profile_call(api_key, obs_txt)
+    kws = _clean_kws(obj, [])
+    tries = 0
+    while len(kws) < 5 and tries < 2:
+        tries += 1
+        obj2 = _profile_call(api_key, obs_txt, strict_need=5 - len(kws), existing=kws)
+        kws = _clean_kws(obj2, kws)
+    return {"keywords": kws[:5], "styles": obj.get("styles") or [],
             "summary": obj.get("summary", "")}
 
 
 def b_candidates(dx_key, llm_key, obs, exclude, max_kw=5):
     """B 榜：按账号近期画像搜同类歌，独立于 A 榜候选。"""
     prof = llm_style_profile(llm_key, obs)
-    kws = list(prof.get("keywords") or [])
-    # 固定扩路词：把候选池撑大（尤其 B 榜门槛提到 70 之后）
-    for extra_kw in ("经典老歌", "童谣"):
-        if extra_kw not in kws:
-            kws.append(extra_kw)
-    kws = kws[:max_kw]
+    kws = list(prof.get("keywords") or [])[:max_kw]
     prof["keywords"] = kws
     if not kws:
         return prof, []
