@@ -353,6 +353,13 @@ def render(songs, total_cands, missing_tags, warnings=None):
         if s.get("topic_n"):
             extra = f"（近3天{s['topic_n3']}条）" if s.get("topic_n3") else ""
             bits.append(f"近10天翻唱{s['topic_n']}条{extra}")
+        if s.get("peers_n"):
+            bits.append(f"{s['peers_n']}个博主唱过")
+        if s.get("peer_likes_max"):
+            mx = s["peer_likes_max"]
+            bits.append(f"最高赞{mx/10000:.1f}万" if mx >= 10000 else f"最高赞{mx}")
+        if s.get("peer_last"):
+            bits.append(f"最近{s['peer_last'][5:]}")
         if s.get("topic_likes_max"):
             mx = s["topic_likes_max"]
             bits.append(f"单条最高赞{mx/10000:.1f}万" if mx >= 10000 else f"单条最高赞{mx}")
@@ -662,6 +669,8 @@ TAG_SUFFIX = ("翻唱挑战", "清唱挑战", "翻唱", "清唱", "歌曲", "版
 
 def clean_tag(t):
     t = (t or "").strip().lstrip("#")
+    if t.startswith("歌曲") and len(t) > 2:
+        t = t[2:]
     for suf in TAG_SUFFIX:
         if t.endswith(suf) and len(t) > len(suf) + 1:
             t = t[: -len(suf)]
@@ -958,6 +967,174 @@ def douyin_songs(key, max_songs=20, topic_ids=None, topic_pages=3):
     out.sort(key=lambda s: s["total"], reverse=True)
     return out
 
+PEER_CACHE_PATH = os.path.join(BASE, "peer_song_cache.json")
+PEER_PROFILE_PATH = os.path.join(BASE, "peer_profiles.json")
+
+PEER_EXTRACT_SYSTEM = (
+    "你是歌曲信息提取器。输入是一批抖音翻唱视频的文案和话题标签，JSON 数组，每项有 i 和 text。"
+    "请判断每条视频翻唱的是哪首歌。返回 JSON 数组 [{\"i\":0,\"song\":\"歌名\"}]；"
+    "判断不出的（纯伴奏、片段、非翻唱）song 填空字符串。只输出 JSON，不要解释。"
+)
+
+
+def load_peer_cache():
+    if not os.path.exists(PEER_CACHE_PATH):
+        return {}
+    try:
+        with open(PEER_CACHE_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_peer_cache(c):
+    with open(PEER_CACHE_PATH, "w", encoding="utf-8") as f:
+        json.dump(c, f, ensure_ascii=False)
+
+
+def llm_extract_songs(api_key, videos, model="deepseek-chat", batch=30):
+    """从标题+话题里让大模型提取歌名，结果按视频缓存。"""
+    cache = load_peer_cache()
+    todo = [v for v in videos if v["key"] not in cache]
+    for i in range(0, len(todo), batch):
+        chunk = todo[i:i + batch]
+        payload = {
+            "model": model, "temperature": 0,
+            "messages": [
+                {"role": "system", "content": PEER_EXTRACT_SYSTEM},
+                {"role": "user", "content": json.dumps(
+                    [{"i": j, "text": c["text"]} for j, c in enumerate(chunk)],
+                    ensure_ascii=False)},
+            ],
+        }
+        req = urllib.request.Request(
+            DEEPSEEK_URL, data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json",
+                     "Authorization": "Bearer " + api_key}, method="POST")
+        with urllib.request.urlopen(req, timeout=90) as r:
+            data = json.loads(r.read().decode("utf-8"))
+        txt = (((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+        txt = txt.strip().strip("`")
+        if txt.startswith("json"):
+            txt = txt[4:].strip()
+        a, b = txt.find("["), txt.rfind("]")
+        arr = json.loads(txt[a:b + 1]) if a >= 0 and b > a else []
+        got = {}
+        for it in arr:
+            j = it.get("i")
+            if isinstance(j, int) and 0 <= j < len(chunk):
+                got[j] = (it.get("song") or "").strip()
+        for j, c in enumerate(chunk):
+            cache[c["key"]] = got.get(j, "")
+        save_peer_cache(cache)
+    return cache
+
+
+
+ARTIST_NAMES = {
+    "林俊杰", "王菲", "张靓颖", "孙燕姿", "蔡琴", "许飞", "邓紫棋", "赵雷",
+    "周杰伦", "陈奕迅", "李荣浩", "毛不易", "薛之谦", "梁静茹", "刘若英",
+    "张惠妹", "莫文蔚", "田馥甄", "陶喆", "王力宏", "五月天", "朴树", "许巍",
+    "许嵩", "孙楠", "张学友", "刘德华", "周深", "单依纯", "张碧晨", "郁可唯",
+}
+
+
+def heuristic_song(tags):
+    """没有大模型时的兜底：从话题标签里挑第一个不像噪音的词当歌名。"""
+    for raw in tags or []:
+        if (raw or "").strip() in TOPIC_NOISE:
+            continue
+        t = clean_tag(raw)
+        if not t or t in TOPIC_NOISE:
+            continue
+        if not (2 <= len(t) <= 12):
+            continue
+        if re.fullmatch(r"[A-Za-z0-9_.\- ]{1,14}", t):
+            continue
+        if any(w in t for w in ("翻唱", "清唱", "弹唱", "计划", "挑战", "新歌", "现场")):
+            continue
+        if t in ARTIST_NAMES:
+            continue
+        return t
+    return ""
+
+
+def peer_songs(dx_key, links, llm_key, max_videos=25):
+    """抓对标博主作品 → 提取歌名 → 按歌聚合。"""
+    profiles = {}
+    if os.path.exists(PEER_PROFILE_PATH):
+        try:
+            with open(PEER_PROFILE_PATH, "r", encoding="utf-8") as f:
+                profiles = json.load(f)
+        except Exception:
+            profiles = {}
+
+    videos = []
+    for i, link in enumerate(links):
+        try:
+            sid = sec_uid_of(link)
+            if sid not in profiles or not profiles[sid].get("name"):
+                prof = dx_get("/douyin/users/get", {"id": sid, "view": "compact"}, dx_key)
+                it0 = (prof.get("data") or {}).get("item") or {}
+                profiles[sid] = {"name": it0.get("name") or f"博主{i + 1}",
+                                 "followers": (it0.get("metrics") or {}).get("followers") or 0}
+            uname = profiles[sid]["name"]
+            items = fetch_videos(dx_key, link)
+        except Exception as e:
+            print("[博主抓取失败]", e)
+            continue
+        for v in items[:max_videos]:
+            title = (v.get("title") or v.get("text") or "").strip()
+            tags = " ".join(v.get("hashtags") or [])
+            key = f"{uname}|{title[:50]}|{str(v.get('published_at'))[:10]}"
+            videos.append({
+                "key": key, "text": (title + " " + tags)[:300], "author": uname,
+                "tags": v.get("hashtags") or [],
+                "likes": (v.get("metrics") or {}).get("likes") or 0,
+                "date": str(v.get("published_at") or "")[:10],
+            })
+    try:
+        with open(PEER_PROFILE_PATH, "w", encoding="utf-8") as f:
+            json.dump(profiles, f, ensure_ascii=False)
+    except Exception:
+        pass
+    authors = {v["author"] for v in videos}
+    print(f"[对标] {len(authors)} 个博主，共 {len(videos)} 条作品")
+
+    if llm_key:
+        song_map = llm_extract_songs(llm_key, videos)
+    else:
+        song_map = {v["key"]: heuristic_song(v.get("tags")) for v in videos}
+    agg = {}
+    for v in videos:
+        nm = (song_map.get(v["key"]) or "").strip()
+        if not nm or len(nm) > 12 or nm in ARTIST_NAMES:
+            continue
+        a = agg.setdefault(nm, {"name": nm, "authors": set(), "n": 0,
+                                "max_likes": 0, "last": ""})
+        a["authors"].add(v["author"])
+        a["n"] += 1
+        a["max_likes"] = max(a["max_likes"], v["likes"])
+        if v["date"] > a["last"]:
+            a["last"] = v["date"]
+
+    out = []
+    for a in agg.values():
+        pn = len(a["authors"])
+        s2 = dict(name=a["name"], singer="", tags=[], note="",
+                  fit=55.0, fit_guess=True, fit_unknown=False,
+                  heat=clamp(45.0 + 14.0 * (pn - 1)), play=60.0, comp=55.0,
+                  users=None, growth=None, prev=0, sat=0.0,
+                  peers_n=pn, peer_likes_max=a["max_likes"],
+                  peer_last=a["last"], peer_videos=a["n"])
+        s2["total"] = round(total_score(s2["fit"], s2["heat"], s2["play"], s2["comp"]), 1)
+        if pn >= 2:
+            out.append(s2)
+    out.sort(key=lambda x: (x["total"], x["peers_n"]), reverse=True)
+    return out
+
+
+
 def render_raw(songs, top_n=10):
     """B 方案：不打分、不排名，只把两路原始证据摆出来，由人挑。"""
     topic = [s for s in songs if s.get("topic_n")]
@@ -999,6 +1176,34 @@ def render_raw(songs, top_n=10):
 def run(args):
     vocab, weights, base, penalty, anchor_n = load_anchors()
     db = load_db()
+
+    if args.source == "peers":
+        cfg = load_config()
+        key = (os.environ.get("DATAXAPI_KEY") or "").strip() or cfg.get("dataxapi_key", "")
+        links = cfg.get("peers") or []
+        if not links:
+            raise SystemExit("config.json 里没有 peers")
+        llm_key = (os.environ.get("DEEPSEEK_API_KEY") or "").strip()
+        songs = peer_songs(key, links, llm_key)
+        if not songs:
+            raise SystemExit("对标博主没有提取到歌名（检查 DeepSeek key）")
+        try:
+            apply_llm(songs, llm_key)
+        except Exception as e:
+            print("[大模型打分失败]", e)
+        picked = assign_roles(songs, args.top)
+        warns = [f"对标 {len(links)} 个博主，{len(songs)} 首歌被 2 个以上博主唱过"]
+        acc = cfg.get("douyin_account", "")
+        if acc:
+            try:
+                line = account_report(key, acc, dt.datetime.now(TZ).date().isoformat())
+                if line:
+                    warns.append("账号 " + line)
+            except Exception as e:
+                print("[账号查询失败]", e)
+        title = f"选题雷达｜对标 {picked[0]['name']} 等 {len(picked)} 首"
+        body = render(picked, len(songs), 0, warns)
+        return finish(args, title, body, picked, len(songs), 0)
 
     if args.source == "douyin":
         cfg = load_config()
@@ -1155,7 +1360,7 @@ def finish(args, title, body, picked, total_cands, missing):
 def main():
     ap = argparse.ArgumentParser(description="选题雷达：从候选池挑 5 首翻唱备选")
     ap.add_argument("--top", type=int, default=5, help="推几首，默认 5")
-    ap.add_argument("--source", default="manual", choices=["manual", "douyin"],
+    ap.add_argument("--source", default="manual", choices=["manual", "douyin", "peers"],
                     help="manual=读 candidates.txt；douyin=自动拉抖音音乐榜")
     ap.add_argument("--max-songs", type=int, default=20,
                     help="抖音模式下最多查几首的使用人数，每首 $0.002")
