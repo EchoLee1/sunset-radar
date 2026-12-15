@@ -1113,22 +1113,27 @@ def peer_songs(dx_key, links, llm_key, max_videos=25):
         if not nm or len(nm) > 12 or nm in ARTIST_NAMES:
             continue
         a = agg.setdefault(nm, {"name": nm, "authors": set(), "n": 0,
-                                "max_likes": 0, "last": "", "ratio": 0.0,
-                                "lf_author": "", "lf_followers": 0, "lf_likes": 0,
-                                "vids": []})
+                                "max_likes": 0, "max_author": "", "max_date": "",
+                                "last": "", "last_author": "", "last_likes": 0,
+                                "ratio": 0.0, "lf_author": "", "lf_followers": 0,
+                                "lf_likes": 0, "lf_date": "", "vids": []})
         a["authors"].add(v["author"])
         a["n"] += 1
-        a["max_likes"] = max(a["max_likes"], v["likes"])
         a["vids"].append({"date": v["date"], "likes": v["likes"],
-                          "author": v["author"], "pinned": v.get("pinned", False)})
-        fow = v.get("followers") or 0
-        if fow > 0:
-            rt = v["likes"] / max(1, fow)
-            if rt > a["ratio"]:
-                a["ratio"] = rt
-                a["lf_author"] = v["author"]
-                a["lf_followers"] = fow
-                a["lf_likes"] = v["likes"]
+                          "author": v["author"], "pinned": v.get("pinned", False),
+                          "followers": v.get("followers") or 0})
+        if v["likes"] > a["max_likes"]:
+            a["max_likes"] = v["likes"]
+            a["max_author"] = v["author"]
+            a["max_date"] = v["date"]
+
+    today = dt.datetime.now(TZ).date()
+
+    def _age_days(d):
+        try:
+            return (today - dt.date.fromisoformat(str(d)[:10])).days
+        except Exception:
+            return 9999
 
     for a in agg.values():
         mx = a.get("max_likes") or 0
@@ -1146,6 +1151,29 @@ def peer_songs(dx_key, links, llm_key, max_videos=25):
             a["last_author"] = ""
             a["last_likes"] = 0
 
+        # 低粉高赞只认“近期”：非置顶、过赞门槛、且发布在 7 天内。
+        # 8 天以前的视频时间分已掉到 60 以下，不该再用来撑低粉高赞分。
+        recent = [x for x in cand if _age_days(x["date"]) <= 7]
+        best_r = 0.0
+        for x in recent:
+            fow = x.get("followers") or 0
+            if fow <= 0:
+                continue
+            rt = x["likes"] / fow
+            if rt > best_r:
+                best_r = rt
+                a["ratio"] = rt
+                a["lf_author"] = x["author"]
+                a["lf_followers"] = fow
+                a["lf_likes"] = x["likes"]
+                a["lf_date"] = x["date"]
+        if best_r <= 0:
+            a["ratio"] = 0.0
+            a["lf_author"] = ""
+            a["lf_followers"] = 0
+            a["lf_likes"] = 0
+            a["lf_date"] = ""
+
     out = []
     for a in agg.values():
         pn = len(a["authors"])
@@ -1154,12 +1182,14 @@ def peer_songs(dx_key, links, llm_key, max_videos=25):
                   heat=clamp(45.0 + 14.0 * (pn - 1)), play=60.0, comp=55.0,
                   users=None, growth=None, prev=0, sat=0.0,
                   peers_n=pn, peer_likes_max=a["max_likes"],
+                  peer_max_author=a.get("max_author", ""),
+                  peer_max_date=a.get("max_date", ""),
                   peer_last=a["last"], peer_videos=a["n"],
                   peer_last_author=a.get("last_author", ""),
                   peer_last_likes=a.get("last_likes", 0),
                   lowfan_ratio=round(a["ratio"], 2), lowfan_author=a["lf_author"],
                   lowfan_followers=a["lf_followers"], lowfan_likes=a["lf_likes"],
-                  lowfan=a["ratio"] >= 5)
+                  lowfan_date=a.get("lf_date", ""), lowfan=a["ratio"] >= 5)
         s2["total"] = round(total_score(s2["fit"], s2["heat"], s2["play"], s2["comp"]), 1)
         if pn >= 2:
             out.append(s2)
@@ -1268,7 +1298,24 @@ def llm_style_profile(api_key, obs):
         obj = json.loads(txt[a:b + 1]) if a >= 0 and b > a else {}
     except Exception:
         obj = {}
-    return {"keywords": obj.get("keywords") or [], "styles": obj.get("styles") or [],
+    raw_kw = obj.get("keywords") or []
+    kws = []
+    for k in raw_kw:
+        kk = re.sub(r"[\s#_\-、，,/]+", "", str(k or ""))
+        if 2 <= len(kk) <= 4 and kk not in kws and re.fullmatch(r"[\u4e00-\u9fa5A-Za-z]+", kk):
+            kws.append(kk)
+    for st in (obj.get("styles") or []):
+        if len(kws) >= 3:
+            break
+        kk = re.sub(r"[^\u4e00-\u9fa5A-Za-z]", "", str(st or ""))[:4]
+        if len(kk) >= 2 and kk not in kws:
+            kws.append(kk)
+    for d in ("怀旧", "抒情", "民谣"):
+        if len(kws) >= 3:
+            break
+        if d not in kws:
+            kws.append(d)
+    return {"keywords": kws[:3], "styles": obj.get("styles") or [],
             "summary": obj.get("summary", "")}
 
 
@@ -1353,23 +1400,39 @@ def recent_obs(dx_key, account_link, llm_key, n=10, days=10, top=3):
     return rows[:top]
 
 
-def llm_self_pick(api_key, obs, cands, n=5):
-    """结合她近期作品表现，从剩余候选里挑 N 首并给理由。"""
-    obs_txt = "；".join(f"{o['song']} {o['likes']}赞" for o in obs[:10]) or "无"
-    avg = int(sum(o["likes"] for o in obs) / len(obs)) if obs else 0
-    names = [s["name"] for s in cands[:60]]
-    if not api_key or not names:
-        for s in cands[:n]:
-            s["self_score"] = round(s.get("fit", 50), 1)
-            s["self_why"] = "候选不足或未启用大模型"
-        return cands[:n]
-    sys_msg = ("你是抖音翻唱选题顾问。根据博主近10天点赞最高的3首歌的风格，从候选里挑最适合她翻唱的歌。"
-               "要求：5首要覆盖这几首歌代表的不同方向，不能5首全是同一类（例如全儿歌）；"
-               "每首的 why 要说明承接了哪一首/哪一种路线。"
-               "只输出 JSON 数组，每项 {\"name\":\"歌名\",\"score\":0-100整数,\"why\":\"不超过16字理由\"}。"
+def allocate_quota(obs, n=5):
+    """按点赞数给 3 个基准方向分名额：每个方向至少 1 首，剩余按点赞比例分配。"""
+    m = len(obs)
+    if m == 0:
+        return []
+    if m >= n:
+        return [1] * n
+    base = [1] * m
+    rem = n - m
+    # 权重用点赞数的平方根：避免一首爆款把 5 个名额几乎全吃掉
+    w = [math.sqrt(max(1, o.get("likes") or 0)) for o in obs]
+    total = sum(w)
+    quota = [x / total * rem for x in w]
+    floors = [int(q) for q in quota]
+    for i in range(m):
+        base[i] += floors[i]
+    left = rem - sum(floors)
+    order = sorted(range(m), key=lambda i: quota[i] - floors[i], reverse=True)
+    for i in order[:left]:
+        base[i] += 1
+    return base
+
+
+def _ask_pick(api_key, anchor, k, cands, used):
+    names = [c["name"] for c in cands if c["name"] not in used][:60]
+    if not names or k <= 0:
+        return []
+    sys_msg = ("你是抖音翻唱选题顾问。给定一首基准歌（博主近期高赞作品），从候选里挑 "
+               f"{k} 首最适合承接它风格的歌。只输出 JSON 数组，每项 "
+               "{\"name\":\"歌名\",\"score\":0-100整数,\"why\":\"不超过16字，说明承接这首基准歌的哪一点\"}。"
                "歌名必须原样取自候选列表。")
-    user_msg = (f"她近10天点赞最高的{len(obs)}首：{obs_txt}。"
-                f"请从候选里挑 {n} 首，score 表示接续她近期路线的适配度。候选：{json.dumps(names, ensure_ascii=False)}")
+    user_msg = (f"基准歌：《{anchor['song']}》 {anchor['likes']} 赞。"
+                f"从候选里挑 {k} 首承接这个风格的歌：{json.dumps(names, ensure_ascii=False)}")
     payload = {"model": "deepseek-chat", "temperature": 0,
                "messages": [{"role": "system", "content": sys_msg},
                             {"role": "user", "content": user_msg}]}
@@ -1384,25 +1447,53 @@ def llm_self_pick(api_key, obs, cands, n=5):
         txt = txt[4:].strip()
     a, b = txt.find("["), txt.rfind("]")
     arr = json.loads(txt[a:b + 1]) if a >= 0 and b > a else []
-    byname = {s["name"]: s for s in cands}
-    picked = []
+    byname = {c["name"]: c for c in cands}
+    out = []
     for it in arr:
         nm = (it.get("name") or "").strip()
-        s = byname.get(nm)
-        if s:
-            s = dict(s)
-            s["self_score"] = int(it.get("score", 0))
-            s["self_why"] = it.get("why", "")
-            picked.append(s)
+        c = byname.get(nm)
+        if not c or nm in used or any(x["name"] == nm for x in out):
+            continue
+        t = dict(c)
+        t["self_score"] = int(it.get("score", 0))
+        t["self_why"] = it.get("why", "")
+        out.append(t)
+    return out[:k]
+
+
+def llm_self_pick(api_key, obs, cands, n=5):
+    """按 3 首基准歌点赞比例分配名额，逐个方向挑（每个方向至少 1 首）。"""
+    if not cands:
+        return []
+    quotas = allocate_quota(obs, n) if obs else [n]
+    picked, used = [], set()
+    if not api_key or not obs:
+        for c in cands[:n]:
+            t = dict(c)
+            t["self_score"] = round(t.get("fit", 50), 1)
+            t["self_why"] = ""
+            t["self_anchor"] = ""
+            picked.append(t)
+        return picked[:n]
+    for anchor, k in zip(obs, quotas):
+        got = _ask_pick(api_key, anchor, k, cands, used)
+        for it in got:
+            it["self_anchor"] = anchor["song"]
+            it["self_anchor_likes"] = anchor["likes"]
+            picked.append(it)
+            used.add(it["name"])
     if len(picked) < n:
-        for s in cands:
+        for c in sorted(cands, key=lambda x: -(x.get("fit") or 0)):
             if len(picked) >= n:
                 break
-            if s["name"] not in {x["name"] for x in picked}:
-                t = dict(s)
-                t["self_score"] = round(t.get("fit", 50), 1)
-                t["self_why"] = ""
-                picked.append(t)
+            if c["name"] in used:
+                continue
+            t = dict(c)
+            t["self_score"] = round(t.get("fit", 50), 1)
+            t["self_why"] = ""
+            t["self_anchor"] = ""
+            picked.append(t)
+            used.add(t["name"])
     return picked[:n]
 
 
@@ -1413,6 +1504,8 @@ def _song_block(i, s, selfmode=False):
         head = f"**{mark} {s['name']}**  自选 {s.get('self_score', 0)}分"
     bits = [f"匹配 {s['fit']:.0f}"]
     if selfmode:
+        if s.get("self_anchor"):
+            bits.append(f"承接《{s['self_anchor']}》")
         if s.get("self_why"):
             bits.append(f"理由：{s['self_why']}")
     else:
@@ -1430,11 +1523,20 @@ def _song_block(i, s, selfmode=False):
             mx = s["peer_likes_max"]
             bits.append(f"最高赞{mx/10000:.1f}万" if mx >= 10000 else f"最高赞{mx}")
     blocks = [head, " ｜ ".join(bits)]
-    if (not selfmode) and s.get("lowfan_followers"):
-        tag = "低粉高赞 · " if s.get("lowfan") else "最高赞那条 · "
-        blocks.append(
-            f"{tag}{s.get('lowfan_author', '')} {int(s['lowfan_followers']):,} 粉 ｜ "
-            f"该条 {int(s.get('lowfan_likes', 0)):,} 赞 ｜ 赞粉比 {s.get('lowfan_ratio', 0):.2f}")
+    if not selfmode:
+        parts = []
+        if s.get("lowfan_followers"):
+            parts.append(
+                f"近期低粉高赞 · {s.get('lowfan_author', '')} {int(s['lowfan_followers']):,} 粉 ｜ "
+                f"该条 {int(s.get('lowfan_likes', 0)):,} 赞 ｜ 赞粉比 {s.get('lowfan_ratio', 0):.2f}"
+                + (f" ｜ 发{s.get('lowfan_date', '')[5:]}" if s.get("lowfan_date") else ""))
+        else:
+            parts.append("近期无低粉高赞样本")
+        if s.get("peer_likes_max"):
+            parts.append(
+                f"历史最高赞(仅参考) · {s.get('peer_max_author', '')} "
+                f"{int(s['peer_likes_max']):,} 赞")
+        blocks.append(" ｜ ".join(parts))
     if s.get("why"):
         blocks.append(f"「{s['why']}」")
     return blocks
@@ -1528,17 +1630,17 @@ def run(args):
                 obs = recent_obs(key, acc, llm_key)
             except Exception as e:
                 print("[自身作品读取失败]", e)
-        prof, b_cands = b_candidates(key, llm_key, obs,
-                                     {s["name"] for s in peer_top})
+        exclude_names = {s["name"] for s in peer_top} | {o["song"] for o in obs}
+        prof, b_cands = b_candidates(key, llm_key, obs, exclude_names)
         if b_cands:
             try:
                 apply_llm(b_cands, llm_key)
             except Exception as e:
                 print("[大模型打分失败]", e)
             good = [x for x in b_cands if x.get("fit", 0) >= 50]
-            if len(good) >= 5:
-                b_cands = good
-        self_picks = llm_self_pick(llm_key, obs, b_cands, 5) if b_cands else []
+        else:
+            good = []
+        self_picks = llm_self_pick(llm_key, obs, good, 5) if good else []
 
         # C 区：candidates.txt 里用户自己填的歌
         manual_rows = parse_candidates(vocab)
@@ -1570,12 +1672,14 @@ def run(args):
 
         warns = [f"对标 {len(links)} 个博主，{len(songs)} 首被 ≥2 人唱过；"
                  f"A分 = 时间{W_TIME:.0%} + 匹配{W_FIT:.0%} + 低粉高赞{W_LOWFAN:.0%} + 共唱{W_CONSENSUS:.0%}",
-                 "时间只算非置顶、赞≥最高赞1%的视频（封顶5000、保底1000）"]
+                 "时间只算非置顶、赞≥最高赞1%的视频（封顶5000、保底1000）",
+                 "低粉高赞只看近7天内的视频；历史最高赞仅作参考"]
         if prof.get("summary"):
             st = "／".join(prof.get("styles") or [])
             warns.append(f"B榜画像：{prof['summary']}"
                          + (f"（方向：{st}）" if st else "")
-                         + f"（关键词：{'、'.join(prof.get('keywords') or [])}）")
+                         + "（3词分别搜再合并："
+                         + " / ".join(prof.get("keywords") or []) + "）")
         if acc:
             try:
                 line = account_report(key, acc, dt.datetime.now(TZ).date().isoformat())
