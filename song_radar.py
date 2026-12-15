@@ -1139,8 +1139,13 @@ def peer_songs(dx_key, links, llm_key, max_videos=25):
         mx = a.get("max_likes") or 0
         # 门槛 = 最高赞 1%，但封顶 5000（防止爆款把门槛拉到几十万）、保底 1000。
         floor = min(5000.0, max(1000.0, mx * 0.01))
+        def _big_low_vid(x):
+            f = x.get("followers") or 0
+            return f >= BIG_FANS and (x["likes"] / max(1, f)) < BIG_MIN_RATIO
+
         cand = [x for x in a.get("vids", [])
-                if (not x["pinned"]) and x["date"] and x["likes"] >= floor]
+                if (not x["pinned"]) and x["date"] and x["likes"] >= floor
+                and not _big_low_vid(x)]
         if cand:
             best = max(cand, key=lambda x: (x["date"], x["likes"]))
             a["last"] = best["date"]
@@ -1286,7 +1291,7 @@ def _profile_call(api_key, obs_txt, strict_need=0, existing=None):
                 "如果这3首风格不同，搜索关键词要覆盖不同方向，不能只围绕其中一首。"
                 "请给出 5 个用于抖音搜索同类歌曲的中文关键词："
                 "每个必须是抖音上真实有人搜的短词（2-4 个汉字，像话题标签），"
-                "例如：儿歌、童谣、怀旧金曲、经典老歌、民谣、离歌；"
+                "必须从这 3 首作品各自的曲风/题材里提炼，不要用通用大词凑数；"
                 "不要写描述句，不要并列组合，不要带年代或题材说明。"
                 "输出 JSON：{\"styles\":[\"曲风1\",\"曲风2\"],"
                 "\"keywords\":[\"词1\",\"词2\",\"词3\",\"词4\",\"词5\"],\"summary\":\"不超过24字\"}")
