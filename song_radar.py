@@ -1439,7 +1439,8 @@ def _ask_pick(api_key, anchor, k, cands, used):
     if not names or k <= 0:
         return []
     sys_msg = ("你是抖音翻唱选题顾问。给定一首基准歌（博主近期高赞作品），从候选里挑 "
-               f"{k} 首最适合承接它风格的歌。只输出 JSON 数组，每项 "
+               f"{k} 首最适合承接它风格的歌。要求：优先大众熟悉、传唱度高的歌；"
+               "太小众、太冷门、网络口水歌、民族风男声合唱这类不要选。只输出 JSON 数组，每项 "
                "{\"name\":\"歌名\",\"score\":0-100整数,\"why\":\"不超过16字，说明承接这首基准歌的哪一点\"}。"
                "歌名必须原样取自候选列表。")
     user_msg = (f"基准歌：《{anchor['song']}》 {anchor['likes']} 赞。"
@@ -1565,7 +1566,7 @@ def render_mix(peer_top, self_picks, warns, manual=None):
     for i, s in enumerate(self_picks):
         blocks += _song_block(i, s, selfmode=True)
     if manual:
-        blocks.append("**C · 你自填的（不占上面 15 个名额）**")
+        blocks.append("**C · 你自填的（不占 A/B 名额）**")
         for i, s in enumerate(manual):
             mark = NUM[i] if i < len(NUM) else f"{i + 1}."
             blocks.append(f"**{mark} {s['name']}**  匹配 {s.get('fit', 0):.0f}")
@@ -1642,7 +1643,7 @@ def run(args):
             print(f"[过滤] 大号且赞粉比<{BIG_MIN_RATIO} 剔除 {len(dropped)} 首")
         rescore_peers(songs)
 
-        peer_top = songs[:5]
+        peer_top = songs[:7]
         acc = cfg.get("douyin_account", "")
         obs = []
         if acc:
@@ -1657,7 +1658,10 @@ def run(args):
                 apply_llm(b_cands, llm_key)
             except Exception as e:
                 print("[大模型打分失败]", e)
-            good = [x for x in b_cands if x.get("fit", 0) >= 50]
+            bad_why = ("口水", "土味", "洗脑", "网络神曲", "低俗", "俗气", "口水歌")
+            good = [x for x in b_cands
+                    if x.get("fit", 0) >= 70
+                    and not any(w in (x.get("why") or "") for w in bad_why)]
         else:
             good = []
         self_picks = llm_self_pick(llm_key, obs, good, 5) if good else []
