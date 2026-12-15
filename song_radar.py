@@ -640,7 +640,9 @@ TOPIC_NOISE = set(("翻唱 清唱 无声卡翻唱 无声卡清唱 无声卡清�
                    "合唱 接力 挑战 变装 打拳变装 好听 推荐 热门 cover Cover COVER 音乐 "
                    "kpop Kpop 霉霉 日常 分享 抖音 唱歌 女声 男声 原声 片段 户外唱歌 "
                    "医生日常 原相机 腿精 反差 真人真唱 唱歌给你听 翻唱歌曲 热门歌曲 "
-                   "爱音乐爱唱歌 零帧起手 平板支撑唱歌挑战 原视频 素人 无声卡 真唱").split())
+                   "爱音乐爱唱歌 零帧起手 平板支撑唱歌挑战 原视频 素人 无声卡 真唱 "
+                   "好歌分享官 好歌分享 每日推荐 宝藏歌曲 歌单推荐 热门音乐 音乐推荐 "
+                   "新歌推荐 翻唱达人 唱见 原唱 合唱版 完整版 清唱版").split())
 
 # 句尾这些赘词去掉后才是歌名，例如「当你翻唱」→「当你」
 TAG_SUFFIX = ("翻唱挑战", "清唱挑战", "翻唱", "清唱", "歌曲", "版本")
@@ -689,6 +691,8 @@ def fetch_topic_songs(key, topic_ids, pages=3, days=10, verbose=True):
                     if any(w in t for w in ("抖音", "活动", "挑战", "计划", "大赛", "玩法", "企划")):
                         continue
                     if not (2 <= len(t) <= 12):
+                        continue
+                    if re.fullmatch(r"[A-Za-z0-9_.\- ]{1,14}", t):
                         continue
                     a = agg.setdefault(t, {"name": t, "n": 0, "likes": 0})
                     a["n"] += 1
@@ -824,7 +828,7 @@ def douyin_songs(key, max_songs=20, topic_ids=None, topic_pages=3):
         if g is None:
             heat = r["heat_norm"]
         else:
-            heat = clamp(45.0 + g / 2.0) if g > 0 else clamp(40.0 + g)
+            heat = clamp(50.0 + 12.0 * math.log10(1.0 + g)) if g > 0 else clamp(40.0 + g)
         if r.get("is_new"):
             heat = clamp(heat + 12)
         s = {
@@ -919,10 +923,12 @@ def run(args):
             title = f"选题雷达｜候选 {len(songs)} 首待筛"
             return finish(args, title, body, [], len(songs), 0)
         picked = assign_roles(songs, args.top)
-        warns = [
-            f"音乐榜 + 话题页共 {len(songs)} 首候选，"
-            "风格按歌名猜，重点看「使用人数」「日均」「话题几条」"
-        ]
+        llm_on = any(s.get("why") for s in songs)
+        if llm_on:
+            tip = "匹配分由 DeepSeek 按她的风格判定，理由附在每首下面"
+        else:
+            tip = "大模型未生效，匹配分仍是歌名关键词估的，仅供参考"
+        warns = [f"音乐榜 + 话题页共 {len(songs)} 首候选，{tip}"]
         acc = cfg.get("douyin_account", "")
         if acc:
             now = dt.datetime.now(TZ)
