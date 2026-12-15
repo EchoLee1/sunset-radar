@@ -1187,9 +1187,11 @@ def peer_songs(dx_key, links, llm_key, max_videos=25):
                   peer_last=a["last"], peer_videos=a["n"],
                   peer_last_author=a.get("last_author", ""),
                   peer_last_likes=a.get("last_likes", 0),
-                  lowfan_ratio=round(a["ratio"], 2), lowfan_author=a["lf_author"],
+                  lowfan_ratio=(round(a["ratio"], 4) if a.get("lf_followers") else None), lowfan_author=a["lf_author"],
                   lowfan_followers=a["lf_followers"], lowfan_likes=a["lf_likes"],
                   lowfan_date=a.get("lf_date", ""), lowfan=a["ratio"] >= 5)
+        s2["big_low"] = bool(a["lf_followers"] >= BIG_FANS
+                             and a["ratio"] < BIG_MIN_RATIO)
         s2["total"] = round(total_score(s2["fit"], s2["heat"], s2["play"], s2["comp"]), 1)
         if pn >= 2:
             out.append(s2)
@@ -1225,8 +1227,10 @@ def time_score_of(days):
 
 def lowfan_score_of(ratio, followers=0, likes=0):
     """低粉高赞：赞粉比越高越好；但粉丝量越大越不说明“歌自己跑出来了”，要打折。"""
-    if not ratio:
-        return 45.0
+    if ratio is None:
+        return 45.0  # 近 7 天没有样本，给中性分
+    if ratio <= 0:
+        return 35.0
     if ratio >= 10:
         sc = 100.0
     elif ratio >= 5:
@@ -1252,6 +1256,10 @@ def lowfan_score_of(ratio, followers=0, likes=0):
 
 
 W_TIME, W_FIT, W_LOWFAN, W_CONSENSUS = 0.40, 0.25, 0.30, 0.05
+
+# 大号硬门槛：粉丝 >= 100 万 且 赞粉比 < 0.05 -> 认定为“号带的不是歌带的”，不进 A 榜
+BIG_FANS = 1_000_000
+BIG_MIN_RATIO = 0.02
 
 
 def rescore_peers(songs):
@@ -1528,7 +1536,9 @@ def _song_block(i, s, selfmode=False):
         if s.get("lowfan_followers"):
             parts.append(
                 f"近期低粉高赞 · {s.get('lowfan_author', '')} {int(s['lowfan_followers']):,} 粉 ｜ "
-                f"该条 {int(s.get('lowfan_likes', 0)):,} 赞 ｜ 赞粉比 {s.get('lowfan_ratio', 0):.2f}"
+                f"该条 {int(s.get('lowfan_likes', 0)):,} 赞 ｜ 赞粉比 "
+                + (f"{s.get('lowfan_ratio', 0):.2f}" if (s.get('lowfan_ratio') or 0) >= 1
+                   else f"{s.get('lowfan_ratio', 0):.4f}")
                 + (f" ｜ 发{s.get('lowfan_date', '')[5:]}" if s.get("lowfan_date") else ""))
         else:
             parts.append("近期无低粉高赞样本")
@@ -1620,6 +1630,13 @@ def run(args):
             apply_llm(songs, llm_key)
         except Exception as e:
             print("[大模型打分失败]", e)
+        dropped = [x for x in songs if x.get("big_low")]
+        for x in dropped:
+            print(f"[剔除] {x['name']} | {x.get('lowfan_author', '')} "
+                  f"{int(x.get('lowfan_followers') or 0):,}粉 | 赞粉比 {x.get('lowfan_ratio')}")
+        songs = [x for x in songs if not x.get("big_low")]
+        if dropped:
+            print(f"[过滤] 大号且赞粉比<{BIG_MIN_RATIO} 剔除 {len(dropped)} 首")
         rescore_peers(songs)
 
         peer_top = songs[:5]
@@ -1673,7 +1690,8 @@ def run(args):
         warns = [f"对标 {len(links)} 个博主，{len(songs)} 首被 ≥2 人唱过；"
                  f"A分 = 时间{W_TIME:.0%} + 匹配{W_FIT:.0%} + 低粉高赞{W_LOWFAN:.0%} + 共唱{W_CONSENSUS:.0%}",
                  "时间只算非置顶、赞≥最高赞1%的视频（封顶5000、保底1000）",
-                 "低粉高赞只看近7天内的视频；历史最高赞仅作参考"]
+                 "低粉高赞只看近7天内的视频；历史最高赞仅作参考",
+                 f"大号(≥{BIG_FANS // 10000}万粉)且赞粉比<{BIG_MIN_RATIO} 直接不进 A 榜"]
         if prof.get("summary"):
             st = "／".join(prof.get("styles") or [])
             warns.append(f"B榜画像：{prof['summary']}"
