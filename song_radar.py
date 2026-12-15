@@ -1381,10 +1381,10 @@ def _song_block(i, s, selfmode=False):
 def render_mix(peer_top, self_picks, warns, manual=None):
     blocks = [f"**选题雷达 · 今日 {len(peer_top) + len(self_picks)} 首**"]
     blocks += warns
-    blocks.append("**A · 对标博主榜（10 首）**")
+    blocks.append(f"**A · 对标博主榜（{len(peer_top)} 首）**")
     for i, s in enumerate(peer_top):
         blocks += _song_block(i, s)
-    blocks.append("**B · 账号自身推荐（5 首）**")
+    blocks.append(f"**B · 账号自身推荐（{len(self_picks)} 首）**")
     for i, s in enumerate(self_picks):
         blocks += _song_block(i, s, selfmode=True)
     if manual:
@@ -1458,7 +1458,7 @@ def run(args):
             print("[大模型打分失败]", e)
         rescore_peers(songs)
 
-        peer_top = songs[:10]
+        peer_top = songs[:5]
         acc = cfg.get("douyin_account", "")
         obs = []
         if acc:
