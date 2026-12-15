@@ -2,6 +2,7 @@ name: song-radar
 
 on:
   schedule:
+    # 北京时间 20:10（UTC 12:10），比落日雷达晚 10 分钟
     - cron: '10 12 * * *'
   workflow_dispatch:
 
@@ -32,14 +33,14 @@ jobs:
           SERVERCHAN_KEY: ${{ secrets.SERVERCHAN_KEY }}
           DATAXAPI_KEY: ${{ secrets.DATAXAPI_KEY }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
-        run: python song_radar.py --source douyin --max-songs 20 --topic-pages 4 --top 20
+        run: python song_radar.py --source peers --top 20
 
       - name: 把历史记录写回仓库
         if: always()
         run: |
           git config user.name  "sunset-radar-bot"
           git config user.email "bot@users.noreply.github.com"
-          git add -A song_history.jsonl music_snapshots.json chart_daily.json llm_scores.json account_snapshots.json author_fans.json 2>/dev/null || true
+          git add -A song_history.jsonl music_snapshots.json chart_daily.json llm_scores.json account_snapshots.json author_fans.json peer_song_cache.json peer_profiles.json peers_raw.json 2>/dev/null || true
           if git diff --cached --quiet; then
             echo "无新记录"
           else
