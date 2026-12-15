@@ -1288,6 +1288,9 @@ def llm_style_profile(api_key, obs):
     sys_msg = ("你是抖音翻唱选题顾问。下面是这位博主近10天点赞最高的3首作品。"
                "请逐首判断风格（年代、题材、传唱度），再归纳共同画像；"
                "如果这3首风格不同，搜索关键词要覆盖不同方向，不能只围绕其中一首。"
+               "keywords 必须是抖音上真实有人搜的短词（2-4 个汉字，像话题标签），"
+               "例如：儿歌、童谣、怀旧金曲、经典老歌、民谣、离歌；"
+               "不要写描述句，不要并列组合，不要带年代或题材说明。"
                "输出 JSON：{\"styles\":[\"曲风1\",\"曲风2\"],\"keywords\":[\"词1\",\"词2\",\"词3\"],\"summary\":\"不超过24字\"}")
     payload = {"model": "deepseek-chat", "temperature": 0,
                "messages": [{"role": "system", "content": sys_msg},
@@ -1692,6 +1695,8 @@ def run(args):
                  "时间只算非置顶、赞≥最高赞1%的视频（封顶5000、保底1000）",
                  "低粉高赞只看近7天内的视频；历史最高赞仅作参考",
                  f"大号(≥{BIG_FANS // 10000}万粉)且赞粉比<{BIG_MIN_RATIO} 直接不进 A 榜"]
+        if len(self_picks) < 5:
+            warns.append(f"B榜只出了 {len(self_picks)} 首（候选不足）")
         if prof.get("summary"):
             st = "／".join(prof.get("styles") or [])
             warns.append(f"B榜画像：{prof['summary']}"
