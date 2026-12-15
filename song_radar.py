@@ -388,7 +388,7 @@ def render(songs, total_cands, missing_tags, warnings=None):
             tag = "低粉高赞 · " if s.get("lowfan") else ""
             blocks.append(
                 f"{tag}作者 {int(s['author_fans']):,} 粉 ｜ 该条 {int(s.get('best_likes', 0)):,} 赞"
-                f" ｜ 赞粉比 {s.get('lowfan_ratio', 0):.1f}")
+                f" ｜ 赞粉比 {s.get('lowfan_ratio', 0):.2f}")
 
         tail = f"{judge(s)}，{hint}"
         if s.get("why"):
@@ -786,7 +786,7 @@ def enrich_lowfan(key, songs, max_lookups=15):
             s["author_fans"] = fans
             s["best_likes"] = b.get("likes") or 0
             s["best_author"] = b.get("author") or ""
-            s["lowfan_ratio"] = round((b.get("likes") or 0) / max(fans, 1), 1)
+            s["lowfan_ratio"] = round((b.get("likes") or 0) / max(fans, 1), 2)
             s["lowfan"] = bool(fans <= 50000 and (b.get("likes") or 0) >= 10000)
     if changed:
         save_author_cache(cache)
@@ -1132,7 +1132,8 @@ def peer_songs(dx_key, links, llm_key, max_videos=25):
 
     for a in agg.values():
         mx = a.get("max_likes") or 0
-        floor = max(2000.0, mx * 0.02)
+        # 门槛 = 最高赞 1%，但封顶 5000（防止爆款把门槛拉到几十万）、保底 1000。
+        floor = min(5000.0, max(1000.0, mx * 0.01))
         cand = [x for x in a.get("vids", [])
                 if (not x["pinned"]) and x["date"] and x["likes"] >= floor]
         if cand:
@@ -1156,7 +1157,7 @@ def peer_songs(dx_key, links, llm_key, max_videos=25):
                   peer_last=a["last"], peer_videos=a["n"],
                   peer_last_author=a.get("last_author", ""),
                   peer_last_likes=a.get("last_likes", 0),
-                  lowfan_ratio=round(a["ratio"], 1), lowfan_author=a["lf_author"],
+                  lowfan_ratio=round(a["ratio"], 2), lowfan_author=a["lf_author"],
                   lowfan_followers=a["lf_followers"], lowfan_likes=a["lf_likes"],
                   lowfan=a["ratio"] >= 5)
         s2["total"] = round(total_score(s2["fit"], s2["heat"], s2["play"], s2["comp"]), 1)
@@ -1220,7 +1221,7 @@ def lowfan_score_of(ratio, followers=0, likes=0):
 
 
 def rescore_peers(songs):
-    """对标榜综合分 = 适配 40% + 时间 25% + 低粉高赞 25% + 共同翻唱 10%。"""
+    """对标榜综合分 = 时间 40% + 适配 25% + 低粉高赞 30% + 共同翻唱 5%。"""
     today = dt.datetime.now(TZ).date()
     for s in songs:
         d = days_since(s.get("peer_last"), today)
@@ -1230,8 +1231,8 @@ def rescore_peers(songs):
                                             s.get("lowfan_followers") or 0,
                                             s.get("lowfan_likes") or 0)
         s["consensus"] = clamp(40.0 + 20.0 * (s.get("peers_n", 1) - 1))
-        s["total"] = round(0.40 * s["fit"] + 0.25 * s["time_score"]
-                           + 0.25 * s["lowfan_score"] + 0.10 * s["consensus"], 1)
+        s["total"] = round(0.40 * s["time_score"] + 0.25 * s["fit"]
+                           + 0.30 * s["lowfan_score"] + 0.05 * s["consensus"], 1)
     songs.sort(key=lambda x: x["total"], reverse=True)
     return songs
 
@@ -1547,7 +1548,7 @@ def run(args):
 
         warns = [f"对标 {len(links)} 个博主，{len(songs)} 首被 ≥2 人唱过；"
                  "A分 = 匹配40% + 时间25% + 低粉高赞25% + 共唱10%",
-                 "时间只算非置顶、且赞 ≥ 最高赞 2% 的视频（低赞新视频不计）"]
+                 "时间只算非置顶、赞≥最高赞1%的视频（封顶5000、保底1000）"]
         if prof.get("summary"):
             warns.append(f"B榜画像：{prof['summary']}（关键词：{'、'.join(prof.get('keywords') or [])}）")
         if acc:
