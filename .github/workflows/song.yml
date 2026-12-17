@@ -2,9 +2,8 @@ name: song-radar
 
 on:
   schedule:
-    # 北京时间 20:10（UTC 12:10），比落日雷达晚 10 分钟
-    # 每周一、四 20:10 各跑一次
-    - cron: '10 12 * * 1,4'
+    # 每周一、四 14:00（北京时间）= UTC 06:00
+    - cron: '0 6 * * 1,4'
   workflow_dispatch:
 
 permissions:
