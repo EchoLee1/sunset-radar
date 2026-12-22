@@ -827,17 +827,23 @@ def save_llm_cache(cache):
         json.dump(cache, f, ensure_ascii=False, indent=0)
 
 
-def llm_judge(songs, api_key, model="deepseek-chat", batch=20):
-    """让大模型逐首判断适不适合她翻唱；结果缓存，避免每天重复付费。"""
+def llm_judge(songs, api_key, model="deepseek-chat", batch=20, hint="", cache_suffix=""):
+    """让大模型逐首判断适不适合她翻唱；结果缓存，避免每天重复付费。
+    hint 追加在评分标准后面（例如账号近期爆款方向）；cache_suffix 防止不同口径互相污染。"""
     cache = load_llm_cache()
-    todo = [s for s in songs if s["name"] not in cache]
+    sys_msg = LLM_SYSTEM + (("\n" + hint) if hint else "")
+
+    def _ck(nm):
+        return nm + cache_suffix
+
+    todo = [s for s in songs if _ck(s["name"]) not in cache]
     for i in range(0, len(todo), batch):
         chunk = todo[i:i + batch]
         payload = {
             "model": model,
             "temperature": 0,
             "messages": [
-                {"role": "system", "content": LLM_SYSTEM},
+                {"role": "system", "content": sys_msg},
                 {"role": "user", "content": json.dumps(
                     [{"name": s["name"], "artist": s.get("singer", "")} for s in chunk],
                     ensure_ascii=False)},
@@ -861,7 +867,7 @@ def llm_judge(songs, api_key, model="deepseek-chat", batch=20):
         for it in items:
             nm = (it.get("name") or "").strip()
             if nm:
-                cache[nm] = {
+                cache[_ck(nm)] = {
                     "fit": float(it.get("fit", 50)),
                     "genre": it.get("genre", ""),
                     "era": it.get("era", ""),
@@ -871,7 +877,7 @@ def llm_judge(songs, api_key, model="deepseek-chat", batch=20):
         save_llm_cache(cache)
 
     for s in songs:
-        c = cache.get(s["name"])
+        c = cache.get(_ck(s["name"]))
         if c and c.get("fit") is not None:
             s["fit"] = round(clamp(float(c["fit"])), 1)
             s["fit_guess"] = False
@@ -882,8 +888,8 @@ def llm_judge(songs, api_key, model="deepseek-chat", batch=20):
     return songs
 
 
-def apply_llm(songs, api_key):
-    llm_judge(songs, api_key)
+def apply_llm(songs, api_key, hint="", cache_suffix=""):
+    llm_judge(songs, api_key, hint=hint, cache_suffix=cache_suffix)
     for s in songs:
         s["total"] = round(
             total_score(s["fit"], s["heat"], s["play"], s["comp"]) - s.get("sat", 0.0), 1)
@@ -1156,9 +1162,9 @@ def peer_songs(dx_key, links, llm_key, max_videos=25):
             a["last_author"] = ""
             a["last_likes"] = 0
 
-        # 低粉高赞只认“近期”：非置顶、过赞门槛、且发布在 7 天内。
-        # 8 天以前的视频时间分已掉到 60 以下，不该再用来撑低粉高赞分。
-        recent = [x for x in cand if _age_days(x["date"]) <= 7]
+        # 低粉高赞只认“近期”：非置顶、过赞门槛、且发布在 3 天内。
+        # 超过 3 天的不再用来撑低粉高赞分（旧视频的赞粉比不代表“现在正在起量”）。
+        recent = [x for x in cand if _age_days(x["date"]) <= FRESH_DAYS]
         best_r = 0.0
         for x in recent:
             fow = x.get("followers") or 0
@@ -1215,17 +1221,18 @@ def days_since(date_str, today=None):
         return 999
 
 
+FRESH_DAYS = 3  # 时间满分与“近期”窗口：只认 3 天内有量的视频
+
+
 def time_score_of(days):
-    """4 天内满分（够她录完剪完发出来）；之后快速衰减。"""
-    if days <= 4:
+    """3 天内满分；超过 3 天迅速衰减（4-5 天已不再给高分，避免推 5 天前的旧证据）。"""
+    if days <= FRESH_DAYS:
         return 100.0
+    if days <= 5:
+        return 55.0
     if days <= 7:
-        return 80.0
+        return 35.0
     if days <= 10:
-        return 60.0
-    if days <= 14:
-        return 40.0
-    if days <= 21:
         return 20.0
     return 10.0
 
@@ -1233,7 +1240,7 @@ def time_score_of(days):
 def lowfan_score_of(ratio, followers=0, likes=0):
     """低粉高赞：赞粉比越高越好；但粉丝量越大越不说明“歌自己跑出来了”，要打折。"""
     if ratio is None:
-        return 45.0  # 近 7 天没有样本，给中性分
+        return 45.0  # 近 3 天没有样本，给中性分
     if ratio <= 0:
         return 35.0
     if ratio >= 10:
@@ -1291,7 +1298,9 @@ def _profile_call(api_key, obs_txt, strict_need=0, existing=None):
                 "如果这3首风格不同，搜索关键词要覆盖不同方向，不能只围绕其中一首。"
                 "请给出 5 个用于抖音搜索同类歌曲的中文关键词："
                 "每个必须是抖音上真实有人搜的短词（2-4 个汉字，像话题标签），"
-                "必须从这 3 首作品各自的曲风/题材里提炼，不要用通用大词凑数；"
+                "必须从这 3 首作品各自的曲风/题材里提炼成能扩散到同类的方向词，"
+                "不要直接写这 3 首歌的歌名（她已经唱过，会被排除），"
+                "不要用翻唱、音乐、热歌这类通用大词凑数；"
                 "不要写描述句，不要并列组合，不要带年代或题材说明。"
                 "输出 JSON：{\"styles\":[\"曲风1\",\"曲风2\"],"
                 "\"keywords\":[\"词1\",\"词2\",\"词3\",\"词4\",\"词5\"],\"summary\":\"不超过24字\"}")
@@ -1317,17 +1326,23 @@ def _profile_call(api_key, obs_txt, strict_need=0, existing=None):
         return {}
 
 
-def _clean_kws(obj, kws):
+GENERIC_KWS = {"翻唱", "音乐", "歌曲", "热歌", "热门", "抖音", "热榜", "歌单", "背景音乐", "热门歌曲"}
+
+
+def _clean_kws(obj, kws, ban=None):
+    """接受 2-4 字关键词；ban=她已唱过的歌名（搜了也会被排除，直接不要）。"""
+    ban = ban or set()
     for k in (obj.get("keywords") or []):
         kk = re.sub(r"[\s#_\-、，,/]+", "", str(k or ""))
-        if 2 <= len(kk) <= 4 and kk not in kws and re.fullmatch(r"[\u4e00-\u9fa5A-Za-z]+", kk):
+        if (2 <= len(kk) <= 4 and kk not in kws and kk not in GENERIC_KWS and kk not in ban
+                and re.fullmatch(r"[\u4e00-\u9fa5A-Za-z]+", kk)):
             kws.append(kk)
         if len(kws) >= 5:
             break
     if len(kws) < 5:
         for st in (obj.get("styles") or []):
             kk = re.sub(r"[^\u4e00-\u9fa5A-Za-z]", "", str(st or ""))[:4]
-            if len(kk) >= 2 and kk not in kws:
+            if len(kk) >= 2 and kk not in kws and kk not in GENERIC_KWS and kk not in ban:
                 kws.append(kk)
             if len(kws) >= 5:
                 break
@@ -1338,41 +1353,50 @@ def llm_style_profile(api_key, obs):
     """从她最近作品的表现里提炼风格画像 + 固定 5 个搜索关键词（不足会追问补足）。"""
     if not api_key or not obs:
         return {"keywords": [], "styles": [], "summary": ""}
+    ban = {str(o.get("song") or "").strip() for o in obs if o.get("song")}
     obs_txt = "；".join(f"{o['song']} {o['likes']}赞({o.get('date','')})" for o in obs)
     obj = _profile_call(api_key, obs_txt)
-    kws = _clean_kws(obj, [])
+    kws = _clean_kws(obj, [], ban)
     tries = 0
     while len(kws) < 5 and tries < 2:
         tries += 1
         obj2 = _profile_call(api_key, obs_txt, strict_need=5 - len(kws), existing=kws)
-        kws = _clean_kws(obj2, kws)
+        kws = _clean_kws(obj2, kws, ban)
     return {"keywords": kws[:5], "styles": obj.get("styles") or [],
             "summary": obj.get("summary", "")}
 
 
+B_QUERY_SUFFIX = "翻唱"
+
+
 def b_candidates(dx_key, llm_key, obs, exclude, max_kw=5):
-    """B 榜：按账号近期画像搜同类歌，独立于 A 榜候选。"""
+    """B 榜：按账号近期画像搜同类歌（关键词+翻唱），独立于 A 榜候选。"""
     prof = llm_style_profile(llm_key, obs)
     kws = list(prof.get("keywords") or [])[:max_kw]
     prof["keywords"] = kws
+    prof["diag"] = {"hits": 0, "songs": 0}
     if not kws:
         return prof, []
-    vids = []
+    vids, seen, hits = [], set(), 0
     for kw in kws:
         try:
-            d = dx_get("/douyin/index/videos/search", {"keyword": kw, "view": "standard"}, dx_key)
+            d = dx_get("/douyin/index/videos/search",
+                       {"keyword": kw + B_QUERY_SUFFIX, "view": "standard"}, dx_key)
         except Exception as e:
             print("[B榜搜索失败]", kw, e)
             continue
         for it in (d.get("data") or {}).get("items") or []:
             txt = (it.get("text") or "").strip()
             vid = str(it.get("id") or "")
-            if not vid:
+            if not vid or vid in seen:
                 continue
+            seen.add(vid)
+            hits += 1
             vids.append({"key": f"kw|{vid}", "text": txt[:300],
                          "author": (it.get("author") or {}).get("name") or "",
                          "likes": (it.get("metrics") or {}).get("likes") or 0,
-                         "tags": []})
+                         "tags": [], "kw": kw})
+    prof["diag"] = {"hits": hits, "songs": 0}
     if not vids:
         return prof, []
     smap = llm_extract_songs(llm_key, vids) if llm_key else {v["key"]: heuristic_song(v.get("tags")) for v in vids}
@@ -1384,6 +1408,7 @@ def b_candidates(dx_key, llm_key, obs, exclude, max_kw=5):
         a = agg.setdefault(nm, {"name": nm, "n": 0, "max_likes": 0})
         a["n"] += 1
         a["max_likes"] = max(a["max_likes"], v["likes"])
+    prof["diag"]["songs"] = len(agg)
     out = []
     for a in agg.values():
         s2 = dict(name=a["name"], singer="", tags=[], note="", fit=55.0, fit_guess=True,
@@ -1664,7 +1689,10 @@ def run(args):
             print(f"[过滤] 大号且赞粉比<{BIG_MIN_RATIO} 剔除 {len(dropped)} 首")
         rescore_peers(songs)
 
-        peer_top = songs[:7]
+        # A 榜：先在 3 天内有量视频的歌里按综合分取，满 7 首才用更旧的补
+        fresh = [x for x in songs if (x.get("time_days") or 9999) <= FRESH_DAYS]
+        stale = [x for x in songs if (x.get("time_days") or 9999) > FRESH_DAYS]
+        peer_top = (fresh + stale)[:7]
         acc = cfg.get("douyin_account", "")
         obs = []
         if acc:
@@ -1674,15 +1702,27 @@ def run(args):
                 print("[自身作品读取失败]", e)
         exclude_names = {s["name"] for s in peer_top} | {o["song"] for o in obs}
         prof, b_cands = b_candidates(key, llm_key, obs, exclude_names)
+        b_relaxed = False
         if b_cands:
+            obs_txt = "、".join(f"《{o['song']}》{o['likes']:,}赞" for o in obs)
+            hint = ("本次是 B 榜专项评估（补充背景，优先于上面的通用分档）："
+                    f"该博主近10天点赞最高的3首是 {obs_txt}，她近期跑出来的方向就是这些。"
+                    "凡与这 3 首同题材、同气质的歌——包括儿歌、童谣、亲子、怀旧儿歌——"
+                    "fit 给 78-95；不要因为是儿歌/童谣就压到 70 以下。")
             try:
-                apply_llm(b_cands, llm_key)
+                apply_llm(b_cands, llm_key, hint=hint, cache_suffix="|B")
             except Exception as e:
                 print("[大模型打分失败]", e)
             bad_why = ("口水", "土味", "洗脑", "网络神曲", "低俗", "俗气", "口水歌")
-            good = [x for x in b_cands
-                    if x.get("fit", 0) >= 70
-                    and not any(w in (x.get("why") or "") for w in bad_why)]
+
+            def _b_ok(x, floor):
+                return (x.get("fit", 0) >= floor
+                        and not any(w in (x.get("why") or "") for w in bad_why))
+
+            good = [x for x in b_cands if _b_ok(x, 70)]
+            if not good:
+                good = [x for x in b_cands if _b_ok(x, 60)]
+                b_relaxed = bool(good)
         else:
             good = []
         self_picks = llm_self_pick(llm_key, obs, good, 5) if good else []
@@ -1718,16 +1758,25 @@ def run(args):
         warns = [f"对标 {len(links)} 个博主，{len(songs)} 首被 ≥2 人唱过；"
                  f"A分 = 时间{W_TIME:.0%} + 匹配{W_FIT:.0%} + 低粉高赞{W_LOWFAN:.0%} + 共唱{W_CONSENSUS:.0%}",
                  "时间只算非置顶、赞≥最高赞1%的视频（封顶5000、保底1000）",
-                 "低粉高赞只看近7天内的视频；历史最高赞仅作参考",
+                 f"时间满分只认 {FRESH_DAYS} 天内有量视频，第 4 天起逐档降分；低粉高赞也只看近 {FRESH_DAYS} 天",
                  f"大号(≥{BIG_FANS // 10000}万粉)且赞粉比<{BIG_MIN_RATIO} 直接不进 A 榜"]
+        if len(fresh) < len(peer_top):
+            warns.append(f"近{FRESH_DAYS}天有量视频的只有 {len(fresh)} 首，"
+                         f"A 榜补入 {len(peer_top) - len(fresh)} 首更旧的（时间分已降档）")
+        diag = prof.get("diag") or {}
         if len(self_picks) < 5:
-            warns.append(f"B榜只出了 {len(self_picks)} 首（候选不足）")
+            tail = (f"；{len(prof.get('keywords') or [])} 词搜出 {diag.get('hits', 0)} 条、"
+                    f"提取到 {diag.get('songs', 0)} 首") if prof.get("keywords") else ""
+            warns.append(f"B榜只出了 {len(self_picks)} 首（候选不足{tail}）")
+        elif b_relaxed:
+            warns.append("B榜没有 ≥70 分的歌，已把门槛降到 60 补位")
         if prof.get("summary"):
             st = "／".join(prof.get("styles") or [])
             warns.append(f"B榜画像：{prof['summary']}"
                          + (f"（方向：{st}）" if st else "")
-                         + f"（{len(prof.get('keywords') or [])}词分别搜再合并："
-                         + " / ".join(prof.get("keywords") or []) + "）")
+                         + f"（{len(prof.get('keywords') or [])}词+「{B_QUERY_SUFFIX}」搜再合并："
+                         + " / ".join(prof.get("keywords") or [])
+                         + f"；命中 {diag.get('hits', 0)} 条→{diag.get('songs', 0)} 首）")
         if acc:
             try:
                 line = account_report(key, acc, dt.datetime.now(TZ).date().isoformat())
