@@ -1025,6 +1025,8 @@ def llm_extract_songs(api_key, videos, model="deepseek-chat", batch=30):
             txt = txt[4:].strip()
         a, b = txt.find("["), txt.rfind("]")
         arr = json.loads(txt[a:b + 1]) if a >= 0 and b > a else []
+        if not arr:
+            continue  # 返回解析失败：不要把这批视频缓存成“非歌曲”，下次还会重试
         got = {}
         for it in arr:
             j = it.get("i")
@@ -1349,11 +1351,11 @@ def _clean_kws(obj, kws, ban=None):
     return kws
 
 
-def llm_style_profile(api_key, obs):
+def llm_style_profile(api_key, obs, ban=None):
     """从她最近作品的表现里提炼风格画像 + 固定 5 个搜索关键词（不足会追问补足）。"""
     if not api_key or not obs:
         return {"keywords": [], "styles": [], "summary": ""}
-    ban = {str(o.get("song") or "").strip() for o in obs if o.get("song")}
+    ban = {str(o.get("song") or "").strip() for o in obs if o.get("song")} | set(ban or ())
     obs_txt = "；".join(f"{o['song']} {o['likes']}赞({o.get('date','')})" for o in obs)
     obj = _profile_call(api_key, obs_txt)
     kws = _clean_kws(obj, [], ban)
@@ -1369,9 +1371,10 @@ def llm_style_profile(api_key, obs):
 B_QUERY_SUFFIX = "翻唱"
 
 
-def b_candidates(dx_key, llm_key, obs, exclude, max_kw=5):
-    """B 榜：按账号近期画像搜同类歌（关键词+翻唱），独立于 A 榜候选。"""
-    prof = llm_style_profile(llm_key, obs)
+def b_candidates(dx_key, llm_key, obs, exclude, max_kw=5, ban=None):
+    """B 榜：按账号近期画像搜同类歌（关键词+翻唱），独立于 A 榜候选。
+    exclude=她已唱过/已在 A 榜的歌名（不进候选）；ban=生成关键词时也禁用的歌名。"""
+    prof = llm_style_profile(llm_key, obs, ban)
     kws = list(prof.get("keywords") or [])[:max_kw]
     prof["keywords"] = kws
     prof["diag"] = {"hits": 0, "songs": 0}
@@ -1418,6 +1421,49 @@ def b_candidates(dx_key, llm_key, obs, exclude, max_kw=5):
         out.append(s2)
     out.sort(key=lambda x: (x["self_n"], x["self_likes_max"]), reverse=True)
     return prof, out
+
+
+def all_self_songs(dx_key, account_link, llm_key, max_pages=16):
+    """翻完她主页全部作品（增量：整页视频都提过名就停），返回她唱过的歌名集合。
+    歌名用 llm_extract_songs 提取，缓存在 peer_song_cache.json 的 self| 键下。"""
+    sid = sec_uid_of(account_link)
+    cache = load_peer_cache()
+    todo, cursor, pages, scans = [], None, 0, 0
+    while pages < max_pages:
+        params = {"id": sid, "view": "standard"}
+        if cursor:
+            params["cursor"] = cursor
+        d = dx_get("/douyin/users/videos/list", params, dx_key)
+        data = d.get("data") or {}
+        items = data.get("items") or []
+        pages += 1
+        page_new = 0
+        for v in items:
+            title = (v.get("title") or v.get("text") or "").strip()
+            k = f"self|{title[:50]}|{str(v.get('published_at'))[:10]}"
+            if k in cache:
+                continue
+            page_new += 1
+            todo.append({
+                "key": k,
+                "text": (title + " " + " ".join(v.get("hashtags") or []))[:300],
+                "author": "", "likes": (v.get("metrics") or {}).get("likes") or 0,
+                "date": str(v.get("published_at") or "")[:10],
+                "tags": v.get("hashtags") or [],
+            })
+        scans += len(items)
+        page = d.get("page") if isinstance(d.get("page"), dict) else (data.get("page") or {})
+        cursor = page.get("next_cursor")
+        if not cursor or not page.get("has_more") or page_new == 0:
+            break
+    if todo and llm_key:
+        llm_extract_songs(llm_key, todo)
+        cache = load_peer_cache()
+    sung = {v for k, v in cache.items()
+            if k.startswith("self|") and v and v not in ARTIST_NAMES}
+    print(f"[曲库] 她唱过的歌 {len(sung)} 首（本次翻 {pages} 页 / {scans} 条视频，"
+          f"新提取 {len(todo)} 条）")
+    return sung
 
 
 def recent_obs(dx_key, account_link, llm_key, n=10, days=10, top=3):
@@ -1700,8 +1746,14 @@ def run(args):
                 obs = recent_obs(key, acc, llm_key)
             except Exception as e:
                 print("[自身作品读取失败]", e)
-        exclude_names = {s["name"] for s in peer_top} | {o["song"] for o in obs}
-        prof, b_cands = b_candidates(key, llm_key, obs, exclude_names)
+        sung = set()
+        if acc:
+            try:
+                sung = all_self_songs(key, acc, llm_key)
+            except Exception as e:
+                print("[曲库读取失败]", e)
+        exclude_names = ({s["name"] for s in peer_top} | {o["song"] for o in obs} | sung)
+        prof, b_cands = b_candidates(key, llm_key, obs, exclude_names, ban=sung)
         b_relaxed = False
         if b_cands:
             obs_txt = "、".join(f"《{o['song']}》{o['likes']:,}赞" for o in obs)
