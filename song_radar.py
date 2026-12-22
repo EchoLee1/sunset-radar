@@ -1164,9 +1164,9 @@ def peer_songs(dx_key, links, llm_key, max_videos=25):
             a["last_author"] = ""
             a["last_likes"] = 0
 
-        # 低粉高赞只认“近期”：非置顶、过赞门槛、且发布在 3 天内。
-        # 超过 3 天的不再用来撑低粉高赞分（旧视频的赞粉比不代表“现在正在起量”）。
-        recent = [x for x in cand if _age_days(x["date"]) <= FRESH_DAYS]
+        # 低粉高赞只认“近期”：非置顶、过赞门槛、且发布在近 3 个自然日内（含今天）。
+        # 超过窗口的不再用来撑低粉高赞分（旧视频的赞粉比不代表“现在正在起量”）。
+        recent = [x for x in cand if is_fresh_days(_age_days(x["date"]))]
         best_r = 0.0
         for x in recent:
             fow = x.get("followers") or 0
@@ -1223,18 +1223,24 @@ def days_since(date_str, today=None):
         return 999
 
 
-FRESH_DAYS = 3  # 时间满分与“近期”窗口：只认 3 天内有量的视频
+FRESH_DAYS = 3  # 时间满分与“近期”窗口：含今天在内共 3 个自然日（今天 12-22 只认 12-20/21/22）
+
+
+def is_fresh_days(days):
+    """窗口判断按“含发布当天与今天”：12-22 看 12-19 算第 4 天，不算 3 天内。"""
+    return days is not None and days < FRESH_DAYS
 
 
 def time_score_of(days):
-    """3 天内满分；超过 3 天迅速衰减（4-5 天已不再给高分，避免推 5 天前的旧证据）。"""
-    if days <= FRESH_DAYS:
+    """时间分：按含头含尾的自然日跨度算；3 天内（最早 T-2）满分，第 4 天起逐档衰减。"""
+    span = days + 1  # 12-22 看 12-19：span=4
+    if span <= FRESH_DAYS:
         return 100.0
-    if days <= 5:
+    if span <= 5:
         return 55.0
-    if days <= 7:
+    if span <= 7:
         return 35.0
-    if days <= 10:
+    if span <= 10:
         return 20.0
     return 10.0
 
@@ -1242,7 +1248,7 @@ def time_score_of(days):
 def lowfan_score_of(ratio, followers=0, likes=0):
     """低粉高赞：赞粉比越高越好；但粉丝量越大越不说明“歌自己跑出来了”，要打折。"""
     if ratio is None:
-        return 45.0  # 近 3 天没有样本，给中性分
+        return 45.0  # 近 3 个自然日没有样本，给中性分
     if ratio <= 0:
         return 35.0
     if ratio >= 10:
@@ -1735,9 +1741,9 @@ def run(args):
             print(f"[过滤] 大号且赞粉比<{BIG_MIN_RATIO} 剔除 {len(dropped)} 首")
         rescore_peers(songs)
 
-        # A 榜：先在 3 天内有量视频的歌里按综合分取，满 7 首才用更旧的补
-        fresh = [x for x in songs if (x.get("time_days") or 9999) <= FRESH_DAYS]
-        stale = [x for x in songs if (x.get("time_days") or 9999) > FRESH_DAYS]
+        # A 榜：先在近 3 个自然日内有量视频的歌里按综合分取，满 7 首才用更旧的补
+        fresh = [x for x in songs if is_fresh_days(x.get("time_days"))]
+        stale = [x for x in songs if not is_fresh_days(x.get("time_days"))]
         peer_top = (fresh + stale)[:7]
         acc = cfg.get("douyin_account", "")
         obs = []
@@ -1807,13 +1813,16 @@ def run(args):
                                        "风格一般，唱可以但别当主打" if f >= 45 else
                                        "偏离她的风格，建议放弃")
 
+        today_d = dt.datetime.now(TZ).date()
+        earliest = (today_d - dt.timedelta(days=FRESH_DAYS - 1)).strftime("%m-%d")
         warns = [f"对标 {len(links)} 个博主，{len(songs)} 首被 ≥2 人唱过；"
                  f"A分 = 时间{W_TIME:.0%} + 匹配{W_FIT:.0%} + 低粉高赞{W_LOWFAN:.0%} + 共唱{W_CONSENSUS:.0%}",
                  "时间只算非置顶、赞≥最高赞1%的视频（封顶5000、保底1000）",
-                 f"时间满分只认 {FRESH_DAYS} 天内有量视频，第 4 天起逐档降分；低粉高赞也只看近 {FRESH_DAYS} 天",
+                 f"时间满分只认近{FRESH_DAYS}个自然日（今天 {today_d.strftime('%m-%d')}，"
+                 f"最早 {earliest} 发布）内的有量视频；更早的逐档降分，低粉高赞同窗口",
                  f"大号(≥{BIG_FANS // 10000}万粉)且赞粉比<{BIG_MIN_RATIO} 直接不进 A 榜"]
         if len(fresh) < len(peer_top):
-            warns.append(f"近{FRESH_DAYS}天有量视频的只有 {len(fresh)} 首，"
+            warns.append(f"{earliest} 起有量视频的只有 {len(fresh)} 首，"
                          f"A 榜补入 {len(peer_top) - len(fresh)} 首更旧的（时间分已降档）")
         diag = prof.get("diag") or {}
         if len(self_picks) < 5:
